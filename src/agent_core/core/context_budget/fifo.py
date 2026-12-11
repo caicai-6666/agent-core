@@ -37,7 +37,7 @@ class FifoUsage:
     def full(self):return self.tokens * 20 >= self.budget * 19
 
 
-async def measure_fifo(request, context, accepted, *, trajectory_budget, count_text):
+async def measure_fifo(request, context, accepted, *, trajectory_budget, count_text, dynamic_context: str | None = None):
     summary_tokens = validate_count(await count_text(render_summary_section(context.summary))) if context.summary else 0
     remaining = trajectory_budget - summary_tokens
     if remaining <= 0:
@@ -47,8 +47,11 @@ async def measure_fifo(request, context, accepted, *, trajectory_budget, count_t
     for turn in context.turns:
         messages = render_history_messages(context.model_copy(update={'summary':None, 'turns':[turn]}))
         counts.append(validate_count(await count_text(render_json(messages))))
-    messages = [{'role':'user', 'content':render_current_input(request)}, *accepted]
-    counts.append(validate_count(await count_text(render_json(messages))))
+    active_messages = []
+    if dynamic_context and dynamic_context.strip():
+        active_messages.append({'role': 'user', 'content': dynamic_context})
+    active_messages.extend([{'role': 'user', 'content': render_current_input(request)}, *accepted])
+    counts.append(validate_count(await count_text(render_json(active_messages))))
     return FifoUsage(tuple(counts), remaining, select_completed_prefix(counts, len(context.turns)))
 
 

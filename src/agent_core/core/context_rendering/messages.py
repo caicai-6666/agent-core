@@ -28,15 +28,21 @@ def build_messages(
     temporary=(),
     system_prompt=SYSTEM_PROMPT,
     include_workspace: bool = True,
+    dynamic_context: str | None = None,
 ):
     if type(include_workspace) is not bool:
         raise ValueError('include_workspace 必须为布尔值')
+    if dynamic_context is not None and not isinstance(dynamic_context, str):
+        raise TypeError('dynamic_context 必须为字符串或 None')
     context = request.context
     if summary is not None:
         context = context.model_copy(update={'summary': summary, 'turns': []})
     messages = [{'role': 'system', 'content': system_prompt}, *render_history_messages(context)]
     if include_workspace:
         messages.append({'role': 'user', 'content': render_workspace_section(workspace or context.workspace)})
+    if dynamic_context and dynamic_context.strip():
+        # 动态只读上下文紧随工作区注入且不进历史前缀，确保 [system_prompt, *history_messages] Prefix Cache 稳定。
+        messages.append({'role': 'user', 'content': dynamic_context})
     messages.append({'role': 'user', 'content': render_current_input(request)})
     # 已接受交互的 source 仅供宿主区分，不送给模型；失败反馈独立临时存在。
     native = validate_native_messages(list(accepted))

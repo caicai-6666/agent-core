@@ -1,8 +1,10 @@
 """持久 Agent：普通/事件流共用同一核心与任务提交路径。"""
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, asdict
 from functools import partial
+import inspect
 import json
 import logging
 from math import isfinite
@@ -75,6 +77,7 @@ class Agent:
                  memory_tools=True, reminder_tools=False,
                  file_note_tools: bool = False, file_note_authorize=None,
                  guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
+                 dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
                  session_capacity=100, session_ttl_seconds=1800, workspace_retention="per_node",
                  lease_seconds: float = 300.0, owner_id: str | None = None):
         if not isinstance(role, str) or not role.strip():
@@ -89,6 +92,8 @@ class Agent:
             raise TypeError('guidance_factory 必须可调用或为 None')
         if prompt_options is not None and not isinstance(prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
+        if dynamic_context_provider is not None and not callable(dynamic_context_provider):
+            raise TypeError('dynamic_context_provider 必须可调用或为 None')
         if owner_id is not None and (not isinstance(owner_id, str) or not owner_id.strip()):
             raise ValueError('owner_id 必须为非空字符串')
         self.lease_seconds = validate_lease_seconds(lease_seconds)
@@ -108,6 +113,7 @@ class Agent:
         self.guidance_factory = guidance_factory
         self.tool_hooks = normalize_tool_hooks(tool_hooks)
         self.prompt_options = prompt_options or PromptOptions()
+        self.dynamic_context_provider = dynamic_context_provider
         self._schedulers = {}
         self._running = set()
         self._closed = False
@@ -142,6 +148,7 @@ class Agent:
                   supplemental='', publish=None, _events=None, _preview=False, _dispatch=None,
                   _repository=None, _control=None, _reminder_repository=None, _session_tools=(), _role=None,
                   _guidance_factory=_UNSET, _tool_hooks=_UNSET, _prompt_options: PromptOptions | None = None,
+                  _dynamic_context_provider=_UNSET,
                   created_at=None, advance_head: bool = True, _display=None, _event_sink=None):
         if self._closed:
             raise RuntimeError('Agent 已关闭')
@@ -149,6 +156,13 @@ class Agent:
             raise ValueError('advance_head 必须为布尔值')
         if _prompt_options is not None and not isinstance(_prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
+        effective_dynamic_provider = (
+            self.dynamic_context_provider
+            if _dynamic_context_provider is _UNSET
+            else _dynamic_context_provider
+        )
+        if effective_dynamic_provider is not None and not callable(effective_dynamic_provider):
+            raise TypeError('dynamic_context_provider 必须可调用或为 None')
         running = asyncio.current_task()
         self._running.add(running)
         journal = None
@@ -389,16 +403,29 @@ class Agent:
             async def progress(value):
                 await recorder.record('progress', asdict(value))
 
+            # 每轮任务开始时实时拉取一次只读动态上下文快照；不写入 task、工作区、system_prompt 或历史前缀。
+            # 回调异常直接抛出，由外层异常处理统一收束任务终态与租约，不静默吞掉。
+            dynamic_context = None
+            if effective_dynamic_provider is not None:
+                raw_dynamic = effective_dynamic_provider()
+                if inspect.isawaitable(raw_dynamic):
+                    raw_dynamic = await raw_dynamic
+                if raw_dynamic is not None and not isinstance(raw_dynamic, str):
+                    raise TypeError('dynamic_context_provider 必须返回字符串或 None')
+                if raw_dynamic and raw_dynamic.strip():
+                    dynamic_context = raw_dynamic
+
             # 仅当本轮工具声明了 session 作用域缓存池时才按 (owner, tree_id) 绑定并钉住。
             if core.registry.has_pools('session'):
                 session_cache = self.cache_scopes.get(owner, tree_id)
                 with session_cache.pin():
                     result = await core.run(request, journal=journal, publish=publish,
                         publish_progress=progress, output_observer=observer,
-                        _session_cache=session_cache)
+                        _session_cache=session_cache, dynamic_context=dynamic_context)
             else:
                 result = await core.run(request, journal=journal, publish=publish,
-                    publish_progress=progress, output_observer=observer)
+                    publish_progress=progress, output_observer=observer,
+                    dynamic_context=dynamic_context)
             # 核心循环已落库终态并释放租约，立即停止续租协程以避免干扰后续索引与收尾。
             if lease_task is not None:
                 lease_task.cancel()

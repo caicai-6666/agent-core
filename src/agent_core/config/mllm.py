@@ -48,6 +48,7 @@ class MLLMSettings(BaseModel):
             profiles = {
                 'deepseek-v4.1-flash.txt': {'low':50, 'medium':75, 'xhigh':100},
                 'glm-5.3-flash.txt': {'low':'low', 'medium':'high', 'xhigh':'max'},
+                'qwen4.txt': {'low':'low', 'medium':'high', 'xhigh':'xhigh'},
             }
             effort = selected.reasoning_effort
             result['reasoning_effort'] = profiles.get(self.tool_tag_file, {}).get(effort, effort)

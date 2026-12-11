@@ -103,9 +103,9 @@ class AgentCore:
             return validate_count(await count_text_tokens(text,self.settings))
         return validate_count(await self.counter([{'role':'user','content':text}],[],generation))
 
-    async def fifo_usage(self,request,context,accepted,generation,trajectory_budget):
+    async def fifo_usage(self,request,context,accepted,generation,trajectory_budget,*,dynamic_context: str | None = None):
         return await measure_fifo(request,context,accepted,trajectory_budget=trajectory_budget,
-            count_text=lambda text:self.count_text(text,generation))
+            count_text=lambda text:self.count_text(text,generation),dynamic_context=dynamic_context)
 
     def generation(self,effort):
         return MLLMGenerationSettings.model_validate({**self.settings.generation.model_dump(),
@@ -165,7 +165,9 @@ class AgentCore:
             max_errors=self.options.max_consecutive_errors,token_budget=token_budget,
             protected=protected,reserved_path=reserved_path,tool_call_template=self.tool_call_template)
 
-    async def run(self,request: AgentInput,*,journal=None,publish=None,publish_progress=None,output_observer: OutputObserver | None = None,_session_cache: CacheScope | None = None) -> AgentResult:
+    async def run(self,request: AgentInput,*,journal=None,publish=None,publish_progress=None,output_observer: OutputObserver | None = None,_session_cache: CacheScope | None = None,dynamic_context: str | None = None) -> AgentResult:
+        if dynamic_context is not None and not isinstance(dynamic_context,str):
+            raise TypeError('dynamic_context 必须为字符串或 None')
         if output_observer is not None and any(t.deliver_output is not None for t in self.registry.entries.values()):
             raise ValueError('条件交付工具不支持流式预览，须在完整参数验收后决定发送')
         from .tool.hooks import FeedbackOnlyHook
@@ -183,7 +185,7 @@ class AgentCore:
         client=self.client or MLLMClient(self.settings)
         try:
             # 多轮探索/助理任务不设累计时限；单次依赖请求与取消清理仍各自有界。
-            return await self._run(request,journal,client,publish,publish_progress,output_observer,_session_cache=_session_cache)
+            return await self._run(request,journal,client,publish,publish_progress,output_observer,_session_cache=_session_cache,dynamic_context=dynamic_context)
         except BaseException as error:
             try:
                 async with asyncio.timeout(self.options.cleanup_timeout_seconds):
@@ -200,7 +202,7 @@ class AgentCore:
             if owned:
                 await client.close()
 
-    async def _run(self,request,journal,client,publish,publish_progress,output_observer,*,_session_cache=None):
+    async def _run(self,request,journal,client,publish,publish_progress,output_observer,*,_session_cache=None,dynamic_context: str | None = None):
         self.registry.require_mode_tools()
         self.registry.require_supported_content(('ordinary','foldable'))
         pages=PageDisplayWindow(self.registry.resolve_page,max_rounds=self.options.page_display_rounds)
@@ -210,7 +212,7 @@ class AgentCore:
         session_cache=CacheScope('session') if owns_session_cache else _session_cache
         try:
             return await self._run_loop(request,journal,client,publish,pages,publish_progress,output_observer,
-                                        task_cache=task_cache,session_cache=session_cache)
+                                        task_cache=task_cache,session_cache=session_cache,dynamic_context=dynamic_context)
         finally:
             try:
                 if task_cache is not None:
@@ -228,7 +230,7 @@ class AgentCore:
                         except Exception as error:
                             journal.audit.append({'event':'preview_cleanup_failed','error_type':type(error).__name__})
 
-    async def _run_loop(self,request,journal,client,publish,pages,publish_progress,output_observer,*,task_cache=None,session_cache=None):
+    async def _run_loop(self,request,journal,client,publish,pages,publish_progress,output_observer,*,task_cache=None,session_cache=None,dynamic_context: str | None = None):
         # 模式状态每次运行独立创建；Core 默认不附加沟通策略。
         request_guidance=self.guidance_factory(self.options) if self.guidance_factory is not None else None
         generation=self.generation(request.thinking_effort)
@@ -264,7 +266,7 @@ class AgentCore:
 
         async def compact(candidate,focus,purpose,protected=None,pending=()):
             nonlocal compressions
-            usage=await self.fifo_usage(request,context,[*accepted,*pending],generation,trajectory_budget)
+            usage=await self.fifo_usage(request,context,[*accepted,*pending],generation,trajectory_budget,dynamic_context=dynamic_context)
             size=usage.prefix_count
             if not size:
                 raise AgentCoreError('没有可压缩的完整历史任务；保留活动任务并停止')
@@ -276,7 +278,7 @@ class AgentCore:
                 generation=generation,workspace_budget=workspace_budget,summary_limit=max(1,int(trajectory_budget*.7)),
                 focus=focus,purpose=purpose,protected=protected)
             updated=context.model_copy(update={'summary':result.summary,'turns':context.turns[size:]})
-            usage=await self.fifo_usage(request,updated,[*accepted,*pending,compression_notice()],generation,trajectory_budget)
+            usage=await self.fifo_usage(request,updated,[*accepted,*pending,compression_notice()],generation,trajectory_budget,dynamic_context=dynamic_context)
             if usage.full:
                 raise AgentCoreError('整理后仍无可继续执行的轨迹容量；不提交候选摘要')
             return result,size,updated
@@ -297,12 +299,12 @@ class AgentCore:
             accepted.append(notice)
 
         for round_number in range(1,self.options.max_rounds+1):
-            usage=await self.fifo_usage(request,context,accepted,generation,trajectory_budget)
+            usage=await self.fifo_usage(request,context,accepted,generation,trajectory_budget,dynamic_context=dynamic_context)
             if not temporary and usage.full:
                 await commit_compaction()
             active_request=request.model_copy(update={'context':context})
             messages,shown=await pages.inject(self.build_messages(active_request,workspace=workspace,
-                accepted=accepted,temporary=temporary))
+                accepted=accepted,temporary=temporary,dynamic_context=dynamic_context))
             if request_guidance is not None:
                 guidance=request_guidance.before_request(round_number)
                 if guidance is not None:messages.append(guidance)

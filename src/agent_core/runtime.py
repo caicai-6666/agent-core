@@ -1,5 +1,6 @@
 """面向业务调用方的树实例；共用一个执行器、驻留池和数据库连接池。"""
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Literal
 
@@ -71,6 +72,7 @@ class TreeAgent:
                 guidance_factory=session.guidance_factory,
                 tool_hooks=dict(session.tool_hooks) if session.tool_hooks else None,
                 prompt_options=session.prompt_options,
+                dynamic_context_provider=session.dynamic_context_provider,
             )
             self._session = session
         return session
@@ -185,23 +187,28 @@ class AgentRuntime:
         return repo, tree.value
 
     async def _restore_session(self, engine, tree_id, role, tools, mode, heartbeat=None, *,
-                               guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None):
+                               guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
+                               dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
         repo, tree = await self._metadata(engine,tree_id)
         if mode is None:
             policy = await repo.storage.read(repo.scope,'runtime_session')
             mode = policy.value['mode'] if policy else 'queue'
         return await engine.sessions._open(self._owner,tree_id,'persistent',mode,ContextInjection(),
             tools=tools,role=role,retention=tree.get('workspace_retention','per_node'),heartbeat=heartbeat,
-            guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options)
+            guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
+            dynamic_context_provider=dynamic_context_provider)
 
     async def create(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode='queue',
                      workspace_retention='per_node', heartbeat: SchedulerSettings | None = None,
-                     guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None):
+                     guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
+                     dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
         if prompt_options is not None and not isinstance(prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
+        if dynamic_context_provider is not None and not callable(dynamic_context_provider):
+            raise TypeError('dynamic_context_provider 必须可调用或为 None')
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
         if workspace_retention not in ('per_node','latest'):
@@ -211,17 +218,21 @@ class AgentRuntime:
         owner = self._owner if persist_new_nodes else 'agent-core:memory'
         session = await engine.sessions._open(owner,tree_id,'persistent' if persist_new_nodes else 'memory',
             execution_mode,ContextInjection(),tools=tools,role=role,retention=workspace_retention,create=True,
-            heartbeat=heartbeat,guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options)
+            heartbeat=heartbeat,guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
+            dynamic_context_provider=dynamic_context_provider)
         return TreeAgent(self,session,tree_id)
 
     async def restore(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode=None,
                       start_node_id=None, heartbeat: SchedulerSettings | None = None,
-                      guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None):
+                      guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
+                      dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
         if prompt_options is not None and not isinstance(prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
+        if dynamic_context_provider is not None and not callable(dynamic_context_provider):
+            raise TypeError('dynamic_context_provider 必须可调用或为 None')
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
         if persist_new_nodes:
@@ -229,7 +240,8 @@ class AgentRuntime:
                 raise ValueError('历史起点用于派生分身，持久实例恢复当前树头')
             session = await self._restore_session(engine,tree_id,role,tools,execution_mode,heartbeat,
                                                   guidance_factory=guidance_factory,tool_hooks=tool_hooks,
-                                                  prompt_options=prompt_options)
+                                                  prompt_options=prompt_options,
+                                                  dynamic_context_provider=dynamic_context_provider)
         else:
             if heartbeat is not None:
                 raise ValueError('分身使用本体的心跳策略')
@@ -240,7 +252,7 @@ class AgentRuntime:
             context = await repo.context(node)
             session = await engine.sessions._open(self._owner,new_tree_id(),'fork','queue' if execution_mode is None else execution_mode,
                 context,reminders=repo,tools=tools,role=role,guidance_factory=guidance_factory,tool_hooks=tool_hooks,
-                prompt_options=prompt_options)
+                prompt_options=prompt_options,dynamic_context_provider=dynamic_context_provider)
         return TreeAgent(self,session,tree_id)
 
     async def tree(self, tree_id: str, *, database=None, include_display: bool = True):
