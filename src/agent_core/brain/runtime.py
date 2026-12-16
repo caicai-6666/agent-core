@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 import inspect
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..adapters.sqlite import SQLiteStorage
 from ..agent import Agent
@@ -34,6 +34,9 @@ from .prompt import (
 )
 from .skills import BrainSkillStore, HardSkillToolRegistry, HardSkillToolSpec
 
+if TYPE_CHECKING:
+    from .memory import BrainMemoryService
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +48,7 @@ class BrainRuntime:
         *,
         models: Models | None = None,
         storage: Any = None,
+        storage_factory: Callable[[], Any | Awaitable[Any]] | None = None,
         agent_config: BrainAgentConfig,
         runtime_config: BrainRuntimeConfig,
         prompt_spec: BrainPromptSpec | None = None,
@@ -60,8 +64,10 @@ class BrainRuntime:
         get_models_and_settings: Callable[[], Awaitable[tuple[Models, RuntimeSettings]]] | None = None,
         inbox: InboxSource | None = None,
         skills: BrainSkillsConfig | None = None,
+        skill_store: BrainSkillStore | None = None,
         hard_skill_tools: HardSkillToolRegistry | Sequence[HardSkillToolSpec] | None = None,
         memory: BrainMemoryConfig | None = None,
+        memory_service: BrainMemoryService | None = None,
         memory_client_factory: Callable[[dict[str, Any], str], Any] | None = None,
         channel: BrainChannelConfig | None = None,
         middleware: MiddlewareClientConfig | None = None,
@@ -74,6 +80,8 @@ class BrainRuntime:
     ) -> None:
         if agent_config.owner_id != runtime_config.owner_id:
             raise ValueError('agent_config.owner_id 与 runtime_config.owner_id 必须一致')
+        if storage is not None and storage_factory is not None:
+            raise ValueError('storage 与 storage_factory 不能同时传入')
         if models is None and models_factory is None and get_models_and_settings is None:
             raise ValueError('必须提供 models、models_factory 或 get_models_and_settings')
         if role is None and prompt_spec is None:
@@ -81,6 +89,7 @@ class BrainRuntime:
 
         self._injected_models = models
         self._storage = storage
+        self._storage_factory = storage_factory
         self._agent_config = agent_config
         self._runtime_config = runtime_config
         self._prompt_spec = prompt_spec
@@ -96,7 +105,13 @@ class BrainRuntime:
         self._get_models_and_settings = get_models_and_settings
         self._inbox = inbox
         self._skill_store: BrainSkillStore | None = None
-        if skills is not None:
+        if skill_store is not None:
+            if skills is not None:
+                raise ValueError('skill_store 与 skills 不能同时传入')
+            if hard_skill_tools is not None:
+                raise ValueError('传入外部 skill_store 时不能同时配置 hard_skill_tools，请直接在 skill_store 内注册硬技能工具')
+            self._skill_store = skill_store
+        elif skills is not None:
             if isinstance(hard_skill_tools, HardSkillToolRegistry):
                 hard_registry = hard_skill_tools
             else:
@@ -108,7 +123,15 @@ class BrainRuntime:
         elif hard_skill_tools is not None:
             raise ValueError('提供 hard_skill_tools 时必须同时配置 skills=BrainSkillsConfig(...)')
         self._memory_service: Any = None
-        if memory is not None and memory.enabled:
+        self._owns_memory_service = False
+        if memory_service is not None:
+            if memory is not None:
+                raise ValueError('memory_service 与 memory 不能同时传入')
+            if memory_client_factory is not None:
+                raise ValueError('传入外部 memory_service 时不能同时配置 memory_client_factory')
+            self._memory_service = memory_service
+            self._owns_memory_service = False
+        elif memory is not None and memory.enabled:
             from .memory import BrainMemoryService, HyMemoryEngine
 
             engine = HyMemoryEngine(memory, client_factory=memory_client_factory)
@@ -119,6 +142,7 @@ class BrainRuntime:
                 workspace_id=memory.workspace_id,
                 owns_engine=True,
             )
+            self._owns_memory_service = True
         self._ops_channel: Any = None
         self._middleware_session: Any = None
         self._owns_middleware_session = False
@@ -142,6 +166,8 @@ class BrainRuntime:
                 repo = SQLiteBrainChannelRepository(storage)
             elif storage is not None and hasattr(storage, 'pool'):
                 repo = MySQLBrainChannelRepository(storage)
+            elif storage_factory is not None:
+                raise ValueError('使用 storage_factory 懒连接存储并启用 channel 时，必须显式提供 channel_repository')
             else:
                 repo = InMemoryBrainChannelRepository()
 
@@ -164,19 +190,16 @@ class BrainRuntime:
                 on_new_inbound=self.notify_new_messages,
             )
             self._inbox = self._ops_channel.inbox
-            self._inbox_guard = BrainInboxGuard(
-                self._ops_channel.inbox,
-                max_mid_turn_absorbs=runtime_config.max_mid_turn_absorbs,
-            )
         elif middleware is not None:
             raise ValueError('提供 middleware=MiddlewareClientConfig(...) 时必须同时配置 channel=BrainChannelConfig(...)')
         self._extra_capabilities = tuple(extra_capabilities)
         self._has_external_side_effect = has_external_side_effect
         self._on_idle = on_idle
 
+        # 统一基于最终解析后的 self._inbox（含 channel 自动托管的 PersistentOpsInbox）构造守卫，避免被空入参覆盖。
         self._inbox_guard: BrainInboxGuard | None = (
-            BrainInboxGuard(inbox, max_mid_turn_absorbs=runtime_config.max_mid_turn_absorbs)
-            if inbox is not None
+            BrainInboxGuard(self._inbox, max_mid_turn_absorbs=runtime_config.max_mid_turn_absorbs)
+            if self._inbox is not None
             else None
         )
         self._agent: Agent | None = None
@@ -259,7 +282,14 @@ class BrainRuntime:
             if self._agent is not None and self._scheduler is not None:
                 return self._agent, self._scheduler
             if self._storage is None:
-                raise RuntimeError('未提供 Storage 适配器，无法初始化 BrainRuntime')
+                if self._storage_factory is None:
+                    raise RuntimeError('未提供 Storage 适配器，无法初始化 BrainRuntime')
+                resolved_storage = self._storage_factory()
+                if inspect.isawaitable(resolved_storage):
+                    resolved_storage = await resolved_storage
+                if resolved_storage is None:
+                    raise RuntimeError('storage_factory 返回了 None，无法初始化 BrainRuntime')
+                self._storage = resolved_storage
 
             if self._injected_models is not None:
                 models = self._injected_models
@@ -293,7 +323,7 @@ class BrainRuntime:
                 has_memory=self._memory_service is not None,
                 has_channel=self._ops_channel is not None,
             )
-            if self._memory_service is not None:
+            if self._memory_service is not None and callable(getattr(self._memory_service, 'bind_repository_provider', None)):
                 # 严格通过 agent.repository(...) 绑定任务树仓库，复用 workspace_retention='latest' 单一事实来源。
                 self._memory_service.bind_repository_provider(
                     lambda: agent.repository(self._runtime_config.owner_id, self._runtime_config.tree_id)
@@ -509,7 +539,7 @@ class BrainRuntime:
             with suppress(Exception):
                 await self._middleware_session.close()
 
-        if self._memory_service is not None:
+        if self._owns_memory_service and self._memory_service is not None:
             with suppress(Exception):
                 await self._memory_service.close()
 

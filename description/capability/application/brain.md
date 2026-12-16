@@ -10,6 +10,7 @@
 - **共享宿主底座**：`BrainRuntime` 复用宿主的 `Storage`（SQLite 或 MySQL）与 `Models`，不拥有业务数据库模型，也不读取 `.env`。
 - **去业务化插槽**：宿主通过 `BrainPromptSpec` 注入应用名称、身份、生态上下文和禁区边界，通过 `tools` 挂载应用感知、子 Agent 分身或 MCP 工具。
 - **可选模块按需开关**：`skills`、`memory`、`channel` / `middleware` 任一传入 `None` 时不加载对应子模块、不注册工具、也不请求可选重依赖。
+- **外部组件注入与存储懒解析**：支持通过 `skill_store` / `memory_service` 注入外部预先构造好的实例（外部 `memory_service` 由调用方自行管理关闭生命周期）；当进程启动阶段数据库尚未就绪时，可通过 `storage_factory` 替代 `storage` 在首次执行时再异步建立连接（配合 `channel` 时需同时提供 `channel_repository`）。
 
 ---
 
