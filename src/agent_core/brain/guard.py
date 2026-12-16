@@ -1,9 +1,11 @@
 """应用大脑（主 Agent）收件箱软感知打断引导、读取工具与 `finish_task` 未读门禁。"""
 
+from __future__ import annotations
+
 from collections import deque
 from collections.abc import Callable, Sequence
 import threading
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -15,6 +17,15 @@ from ..core.tool.feedback import with_feedback
 from ..core.tool.hooks import FeedbackOnlyHook
 from ..core.tool.result import ToolExecution, ToolExecutionResult
 from .context import InboxIncomingMessage, render_mid_turn_unread_notice, render_ops_messages_batch
+from .group.context import (
+    READ_NEW_GROUP_MESSAGES_TOOL_NAME,
+    render_group_passive_heartbeat_notice,
+    render_group_wakeup_notice,
+)
+
+if TYPE_CHECKING:
+    from .group.models import GroupIncomingMessage
+    from .group.service import GroupInboxSource
 
 READ_NEW_OPS_MESSAGES_TOOL_NAME = 'read_new_ops_messages'
 
@@ -95,93 +106,216 @@ class BrainInboxGuidance:
         self._guard = guard
 
     def before_request(self, round_number: int) -> dict[str, str] | None:
-        _ = round_number
-        return self._guard.build_before_request_guidance()
+        return self._guard.build_before_request_guidance(round_number=round_number)
 
     def after_output(self, kind: str) -> None:
         _ = kind
 
 
 class BrainInboxGuard:
-    """管理单轮执行中的软感知增量吸收次数上限，并防止遗漏未读消息就提前收口。"""
+    """管理单轮执行中的双邮箱软感知打断、心跳首轮旁听提示、提前收口拦截与同群发前门禁。"""
 
     def __init__(
         self,
-        inbox: InboxSource,
+        inbox: InboxSource | None = None,
         *,
+        group_inbox: GroupInboxSource | None = None,
         max_mid_turn_absorbs: int = 3,
+        max_pre_send_deferrals_per_room: int = 2,
         read_tool_name: str = READ_NEW_OPS_MESSAGES_TOOL_NAME,
+        group_read_tool_name: str = READ_NEW_GROUP_MESSAGES_TOOL_NAME,
     ) -> None:
+        if inbox is None and group_inbox is None:
+            raise ValueError('inbox 与 group_inbox 不能同时为空')
         if max_mid_turn_absorbs < 1:
             raise ValueError('max_mid_turn_absorbs 必须大于等于 1')
+        if max_pre_send_deferrals_per_room < 0:
+            raise ValueError('max_pre_send_deferrals_per_room 不能为负数')
         if not read_tool_name.strip():
             raise ValueError('read_tool_name 不能为空白')
+        if not group_read_tool_name.strip():
+            raise ValueError('group_read_tool_name 不能为空白')
         self._inbox = inbox
+        self._group_inbox = group_inbox
         self._max_mid_turn_absorbs = max_mid_turn_absorbs
+        self._max_pre_send_deferrals_per_room = max_pre_send_deferrals_per_room
         self.read_tool_name = read_tool_name
+        self.group_read_tool_name = group_read_tool_name
         self._lock = threading.RLock()
         self._absorbed_batches = 0
+        self._pre_send_deferrals: dict[str, int] = {}
+        self._round1_passive_noticed = False
+
+    @property
+    def has_ops_inbox(self) -> bool:
+        return self._inbox is not None
+
+    @property
+    def has_group_inbox(self) -> bool:
+        return self._group_inbox is not None
 
     @property
     def max_mid_turn_absorbs(self) -> int:
         return self._max_mid_turn_absorbs
 
     @property
+    def max_pre_send_deferrals_per_room(self) -> int:
+        return self._max_pre_send_deferrals_per_room
+
+    @property
     def absorbed_batches(self) -> int:
         with self._lock:
             return self._absorbed_batches
 
+    def pre_send_deferrals_used(self, room_id: str) -> int:
+        with self._lock:
+            return self._pre_send_deferrals.get(room_id, 0)
+
     def begin_turn(self) -> None:
-        """每轮任务启动时重置执行中吸收次数计数。"""
+        """每轮任务启动时重置执行中吸收次数、同群发前退让计数与首轮旁听提醒标记。"""
         with self._lock:
             self._absorbed_batches = 0
+            self._pre_send_deferrals.clear()
+            self._round1_passive_noticed = False
 
     def can_absorb_more(self) -> bool:
-        """判断是否仍允许在当前轮次继续顺延吸收新消息。"""
+        """判断是否仍允许在当前轮次继续顺延吸收高优新消息。"""
         with self._lock:
             return self._absorbed_batches < self._max_mid_turn_absorbs
 
     def peek_unread(self) -> tuple[InboxIncomingMessage, ...]:
+        if self._inbox is None:
+            return ()
         return self._inbox.peek_unread()
 
+    def peek_group_wakeup_unread(self) -> tuple[GroupIncomingMessage, ...]:
+        if self._group_inbox is None:
+            return ()
+        return self._group_inbox.peek_wakeup_unread()
+
+    def peek_group_all_unread(self, *, room_id: str | None = None) -> tuple[GroupIncomingMessage, ...]:
+        if self._group_inbox is None:
+            return ()
+        return self._group_inbox.peek_all_unread(room_id=room_id)
+
     async def consume_unread(self) -> tuple[InboxIncomingMessage, ...]:
-        """拉取未读消息并记入本轮已吸收批次数（空批次不消耗预算）。"""
+        """拉取未读私聊消息并记入本轮已吸收批次数（空批次不消耗预算）。"""
+        if self._inbox is None:
+            return ()
         batch = await self._inbox.consume_unread()
         if batch:
             with self._lock:
                 self._absorbed_batches += 1
         return batch
 
-    def build_before_request_guidance(self) -> dict[str, str] | None:
-        """若本轮未超顺延上限且收件箱有未读新消息，注入轻量临时红点提示。"""
-        if not self.can_absorb_more():
+    async def consume_group_unread(self, *, room_id: str | None = None) -> tuple[GroupIncomingMessage, ...]:
+        """拉取未读群消息；仅当包含 `should_wake=True` 消息时计入强打断顺延预算。"""
+        if self._group_inbox is None:
+            return ()
+        batch = await self._group_inbox.consume_unread(room_id=room_id)
+        if batch and any(msg.should_wake for msg in batch):
+            with self._lock:
+                self._absorbed_batches += 1
+        return batch
+
+    def try_defer_group_send(self, room_id: str) -> tuple[GroupIncomingMessage, ...] | None:
+        """同群发前门禁：发现群内尚有未读发言且未达退让上限时暂缓本次发送。"""
+        if self._group_inbox is None or self._max_pre_send_deferrals_per_room <= 0:
             return None
-        unread = self.peek_unread()
-        if not unread:
+        pending = self._group_inbox.peek_all_unread(room_id=room_id)
+        if not pending:
             return None
-        notice = render_mid_turn_unread_notice(unread, read_tool_name=self.read_tool_name)
-        return build_system_guidence_message(
-            kind='action_guidance',
-            reason=notice,
-            required_action=(
-                f'请先调用 `{self.read_tool_name}` 读取执行期间新到的消息内容，'
-                '再决定将其合并入当前回复还是单独另行回复。'
-            ),
-        )
+        with self._lock:
+            used = self._pre_send_deferrals.get(room_id, 0)
+            if used >= self._max_pre_send_deferrals_per_room:
+                return None
+            self._pre_send_deferrals[room_id] = used + 1
+            return pending
+
+    def build_before_request_guidance(self, *, round_number: int = 1) -> dict[str, str] | None:
+        """区分高优强打断（全轮次）与心跳/定时唤醒首轮旁听提示（仅 round 1）。"""
+        if self.can_absorb_more():
+            ops_unread = self.peek_unread()
+            group_wakeup = self.peek_group_wakeup_unread()
+            if ops_unread and group_wakeup:
+                reason = (
+                    render_mid_turn_unread_notice(ops_unread, read_tool_name=self.read_tool_name)
+                    + '\n'
+                    + render_group_wakeup_notice(group_wakeup, read_tool_name=self.group_read_tool_name)
+                )
+                return build_system_guidence_message(
+                    kind='action_guidance',
+                    reason=reason,
+                    required_action=(
+                        f'请先分别调用 `{self.read_tool_name}` 与 `{self.group_read_tool_name}` 查看新消息后再决定回复策略。'
+                    ),
+                )
+            if ops_unread:
+                notice = render_mid_turn_unread_notice(ops_unread, read_tool_name=self.read_tool_name)
+                return build_system_guidence_message(
+                    kind='action_guidance',
+                    reason=notice,
+                    required_action=(
+                        f'请先调用 `{self.read_tool_name}` 读取执行期间新到的消息内容，'
+                        '再决定将其合并入当前回复还是单独另行回复。'
+                    ),
+                )
+            if group_wakeup:
+                notice = render_group_wakeup_notice(group_wakeup, read_tool_name=self.group_read_tool_name)
+                return build_system_guidence_message(
+                    kind='action_guidance',
+                    reason=notice,
+                    required_action=(
+                        f'请先调用 `{self.group_read_tool_name}` 阅览协作群新动态后再决定是否回应。'
+                    ),
+                )
+
+        # 情况 B：仅在 round_number == 1 且无高优未读时，温和提示休眠期间积累的旁听群动态。
+        if round_number == 1 and self._group_inbox is not None:
+            with self._lock:
+                if self._round1_passive_noticed:
+                    return None
+                passive_all = self.peek_group_all_unread()
+                if not passive_all:
+                    return None
+                self._round1_passive_noticed = True
+            return build_system_guidence_message(
+                kind='action_guidance',
+                reason=render_group_passive_heartbeat_notice(
+                    passive_all,
+                    read_tool_name=self.group_read_tool_name,
+                ),
+                required_action=(
+                    f'请先调用 `{self.group_read_tool_name}` 阅览旁听群动态后再判断是否需要回应或静默消化。'
+                ),
+            )
+        return None
 
     def assert_can_finish(self) -> None:
-        """在 `finish_task` 前兜底检查未读新消息；达到顺延上限后自动放行交由下一轮接手。"""
+        """在 `finish_task` 前仅兜底检查高优未读（私聊 + `should_wake=True` 群消息），绝不因普通旁听拦截。"""
         if not self.can_absorb_more():
             return
-        unread = self.peek_unread()
-        if not unread:
+        ops_unread = self.peek_unread()
+        group_wakeup = self.peek_group_wakeup_unread()
+        if not ops_unread and not group_wakeup:
             return
-        ids = '、'.join(f'`{item.message_id}`' for item in unread[:3])
-        if len(unread) > 3:
-            ids += f' 等 {len(unread)} 条'
+        reasons: list[str] = []
+        actions: list[str] = []
+        if ops_unread:
+            ids = '、'.join(f'`{item.message_id}`' for item in ops_unread[:3])
+            if len(ops_unread) > 3:
+                ids += f' 等 {len(ops_unread)} 条'
+            reasons.append(f'收件箱新增了 {len(ops_unread)} 条尚未读取的开发者消息（{ids}）')
+            actions.append(f'调用 `{self.read_tool_name}`')
+        if group_wakeup:
+            ids = '、'.join(f'`{item.message_id}`' for item in group_wakeup[:3])
+            if len(group_wakeup) > 3:
+                ids += f' 等 {len(group_wakeup)} 条'
+            reasons.append(f'协作群新增了 {len(group_wakeup)} 条需关注的新消息（{ids}）')
+            actions.append(f'调用 `{self.group_read_tool_name}`')
         raise ModelActionRejected(
-            f'当前不能结束本轮任务：在你执行期间收件箱新增了 {len(unread)} 条尚未读取的开发者消息（{ids}）。',
-            f'请先调用 `{self.read_tool_name}` 查看内容，判断是否需要补充或单独回复后再调用 `finish_task`。',
+            '当前不能结束本轮任务：在你执行期间' + '，且'.join(reasons) + '。',
+            '请先' + '并'.join(actions) + '查看内容，判断是否需要补充或回应后再调用 `finish_task`。',
         )
 
     def make_guidance_factory(self) -> Callable[[CoreSettings], BrainInboxGuidance]:
@@ -288,10 +422,16 @@ class BrainFinishTaskTool(FinishTaskTool):
     def __init__(self, guard: BrainInboxGuard | None = None) -> None:
         self._guard = guard
         if guard is not None:
+            tools_hint: list[str] = []
+            if guard.has_ops_inbox:
+                tools_hint.append(f'`{guard.read_tool_name}`')
+            if guard.has_group_inbox:
+                tools_hint.append(f'`{guard.group_read_tool_name}`')
+            joined = ' 或 '.join(tools_hint)
             self.description = (
                 '提交本轮内部总结并结束当前执行轮次（仅作后台收口，不会自动向普通用户广播）。'
                 '若执行期间收到了尚未读取的新消息提醒且未达本轮顺延上限，'
-                f'须先调用 `{guard.read_tool_name}` 拉取并处理新消息后再调用本工具结束本轮；'
+                f'须先调用 {joined} 拉取并处理新消息后再调用本工具结束本轮；'
                 '在例行心跳轮次中若未调用其他工具、未修改工作区且确认无事可做，可同时显式传入 `send_to_user=false, prune_current_task=true` 静默裁剪本次空转记录。'
             )
         super().__init__()

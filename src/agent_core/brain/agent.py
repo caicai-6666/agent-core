@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .channel.tools import BrainOpsChannel
+    from .group.service import BrainGroupChannelService
     from .memory.tools import BrainMemoryStore
 
 from ..agent import Agent
@@ -63,6 +64,7 @@ def build_brain_agent(
     skill_store: BrainSkillStore | None = None,
     memory_store: BrainMemoryStore | None = None,
     ops_channel: BrainOpsChannel | None = None,
+    group_channel: BrainGroupChannelService | None = None,
     finish_task: Any = None,
     guidance_factory: Callable[..., Any] | None = None,
     tool_hooks: Any = None,
@@ -70,11 +72,13 @@ def build_brain_agent(
     has_skills: bool = False,
     has_memory: bool = False,
     has_channel: bool = False,
+    has_group_channel: bool = False,
 ) -> Agent:
     """构建主 Agent（应用大脑）基础运行实例；业务工具、收件箱守卫与扩展能力按需注入。"""
     effective_has_skills = has_skills or skill_store is not None
     effective_has_memory = has_memory or memory_store is not None
     effective_has_channel = has_channel or ops_channel is not None
+    effective_has_group = has_group_channel or group_channel is not None
     if role is not None:
         effective_role = role
     elif prompt_spec is not None:
@@ -83,6 +87,7 @@ def build_brain_agent(
             has_skills=effective_has_skills,
             has_memory=effective_has_memory,
             has_channel=effective_has_channel,
+            has_group_channel=effective_has_group,
         )
     else:
         raise ValueError('构建 Brain Agent 必须提供 prompt_spec 或显式 role')
@@ -98,11 +103,15 @@ def build_brain_agent(
         from .channel.tools import build_brain_ops_channel_tools
 
         effective_tools.extend(build_brain_ops_channel_tools(ops_channel))
+    if group_channel is not None:
+        from .group.tools import build_brain_group_channel_tools
+
+        effective_tools.extend(build_brain_group_channel_tools(group_channel, inbox_guard=inbox_guard))
     effective_finish_task = finish_task
     effective_guidance_factory = guidance_factory
 
     if inbox_guard is not None:
-        if not any(tool.name == inbox_guard.read_tool_name for tool in effective_tools):
+        if inbox_guard.has_ops_inbox and not any(tool.name == inbox_guard.read_tool_name for tool in effective_tools):
             effective_tools.append(build_read_new_ops_messages_tool(inbox_guard))
         if effective_finish_task is None:
             effective_finish_task = build_brain_finish_task_tool(inbox_guard)

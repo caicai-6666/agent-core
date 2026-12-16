@@ -23,7 +23,7 @@ database = SQLiteStorage.connect(database_path)
 
 `agent_core_schema` 登记结构版本，当前为 1。两种 `connect` 都检查版本、必需列类型和唯一键。部署脚本可重复执行；旧 SQLite 表保留数据和扩展列。兼容构造器 `SQLiteStorage(path)` 仍可为旧调用者自动准备本地库。MySQL 连接池由宿主负责关闭。
 
-> **应用大脑独立通道表：** 可选子包 `agent_core.brain.channel` 使用的 `brain_channel_messages`、`brain_channel_attachments` 与 `brain_channel_cursors` 三张表独立于核心 `schema_sql()`，仅在宿主显式执行 `brain_schema_sql(dialect)` 时创建，接入说明见[应用大脑子包接入指南](../../capability/application/brain.md#通道独立数据库建表)。
+> **应用大脑独立通道表：** 可选子包 `agent_core.brain.channel`（`brain_channel_messages`、`brain_channel_attachments`，由 `brain_schema_sql(dialect)` 创建）与 `agent_core.brain.group`（`brain_group_rooms`、`brain_group_messages`，由 `brain_group_schema_sql(dialect)` 创建）均独立于核心 `schema_sql()`，接入说明见[应用大脑子包接入指南](../../capability/application/brain.md#通道独立数据库建表)。
 
 | 表 | 用途 | 唯一键 |
 |---|---|---|

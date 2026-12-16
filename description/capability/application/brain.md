@@ -9,7 +9,7 @@
 - **按需导入**：顶层包 `agent_core.__init__` 不导入 `agent_core.brain`，核心仅安装 5 个基础依赖即可运行既有 `AgentRuntime` / `TreeAgent`。
 - **共享宿主底座**：`BrainRuntime` 复用宿主的 `Storage`（SQLite 或 MySQL）与 `Models`，不拥有业务数据库模型，也不读取 `.env`。
 - **去业务化插槽**：宿主通过 `BrainPromptSpec` 注入应用名称、身份、生态上下文和禁区边界，通过 `tools` 挂载应用感知、子 Agent 分身或 MCP 工具。
-- **可选模块按需开关**：`skills`、`memory`、`channel` / `middleware` 任一传入 `None` 时不加载对应子模块、不注册工具、也不请求可选重依赖。
+- **可选模块按需开关**：`skills`、`memory`、`channel`、`group_channel` 任一传入 `None` 时不加载对应子模块、不注册工具、也不请求可选重依赖；`channel` 与 `group_channel` 可单开或双开，共启用时复用同一个 `MiddlewareSessionService`（仅登录一次）。
 - **外部组件注入与存储懒解析**：支持通过 `skill_store` / `memory_service` 注入外部预先构造好的实例（外部 `memory_service` 由调用方自行管理关闭生命周期）；当进程启动阶段数据库尚未就绪时，可通过 `storage_factory` 替代 `storage` 在首次执行时再异步建立连接（配合 `channel` 时需同时提供 `channel_repository`）。
 
 ---
@@ -49,7 +49,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 | `agent_core.brain` | `BrainRuntime`、`BrainAgentConfig`、`BrainRuntimeConfig`、`BrainPromptSpec`、`BrainPromptComposer`、`BrainInboxGuard`、`BrainFinishTaskTool` | `read_new_ops_messages`、重写 `finish_task`（含 `prune_current_task`） | 单飞协调循环、收件箱软中断红点提示、心跳对账与优雅停机 |
 | `agent_core.brain.skills` | `BrainSkillsConfig`、`BrainSkillStore`、`HardSkillToolRegistry`、`build_subagent_soft_skill_tools` | `list_skills`、`read_skill_file`、`write_soft_skill_file`、`delete_soft_skill`、`get_skill_tool_schema`、`invoke_skill_tool` | 硬技能只读与软技能可写物理隔离、原子写文件与子 Agent 只读软技能分发 |
 | `agent_core.brain.memory` | `BrainMemoryConfig`、`HyMemoryEngine`、`BrainMemoryService` | `read_memory_overview`、`recall_memory`、`list_memories`、`save_memory`、`update_memory`、`delete_memory`、`list_work_history`、`archive_working_memory` | 惰性桥接 `hy-memory`，统一处理工作轨迹归档与后台间隔 `evolve` |
-| `agent_core.brain.channel` | `BrainChannelConfig`、`MiddlewareClientConfig`、`brain_schema_sql`、`SQLiteBrainChannelRepository`、`MySQLBrainChannelRepository`、`MiddlewareClient`、`MiddlewareSessionService`、`BrainChannelFileStore`、`BrainOpsChannelService`、`PersistentOpsInbox` | `send_ops_message`、`list_proposal_drafts`、`read_proposal_draft`、`save_proposal_draft`、`delete_proposal_draft`、`send_ops_proposal`、`read_ops_message_detail`、`list_recent_ops_messages`、`view_pdf` | 通道消息拉取/确认/发布、独立 3 表持久化、纯 PDF 附件、提案草稿防重发与逐页 PDF 查看 |
+| `agent_core.brain.channel` | `BrainChannelConfig`、`MiddlewareClientConfig`、`brain_schema_sql`、`SQLiteBrainChannelRepository`、`MySQLBrainChannelRepository`、`MiddlewareClient`、`MiddlewareSessionService`、`BrainChannelFileStore`、`BrainOpsChannelService`、`PersistentOpsInbox` | `send_ops_message`、`list_proposal_drafts`、`read_proposal_draft`、`save_proposal_draft`、`delete_proposal_draft`、`send_ops_proposal`、`read_ops_message_detail`、`list_recent_ops_messages`、`view_pdf` | 1:1 通道消息拉取/确认/发布、独立 2 表持久化、纯 PDF 附件、提案草稿防重发与逐页 PDF 查看 |
+| `agent_core.brain.group` | `BrainGroupChannelConfig`、`brain_group_schema_sql`、`SQLiteBrainGroupRepository`、`MySQLBrainGroupRepository`、`AgentGroupMiddlewareClient`、`BrainGroupChannelService`、`PersistentGroupInbox` | `list_my_groups`、`read_new_group_messages`、`send_group_message`、`list_group_history` | 跨平台多群协作、`should_wake` 分级唤醒、心跳首轮旁听提示与同群发前未读门禁（`Pre-Send Guard`） |
 
 ### 内核心跳对账配合
 
@@ -64,6 +65,7 @@ from agent_core import AgentRuntime, MySQLStorage
 from agent_core.brain import (
     BrainAgentConfig,
     BrainChannelConfig,
+    BrainGroupChannelConfig,
     BrainMemoryConfig,
     BrainPromptSpec,
     BrainRuntime,
@@ -98,6 +100,7 @@ brain = BrainRuntime(
     skills=BrainSkillsConfig(hard_skills_dir=hard_dir, soft_skills_dir=soft_dir),
     memory=BrainMemoryConfig(workspace_id='lab-scheduler', storage_dir=mem_dir),
     channel=BrainChannelConfig(message_id_prefix='msg_ls_', storage_dir=ch_dir),
+    group_channel=BrainGroupChannelConfig(message_id_prefix='msg_lsgrp_'),
     middleware=MiddlewareClientConfig(base_url=mw_url, platform_code='lab-scheduler', secret=mw_secret),
 )
 await brain.start()
@@ -107,12 +110,14 @@ await brain.start()
 
 ## 通道独立数据库建表
 
-跨平台通道使用的 `brain_channel_messages`、`brain_channel_attachments`、`brain_channel_cursors` 三张表不包含在核心 `schema_sql()` 中。启用持久化通道的宿主应在部署或建表阶段显式执行 `brain_schema_sql(dialect)`：
+跨平台 1:1 通道使用的 `brain_channel_messages`、`brain_channel_attachments` 与多群协作通道使用的 `brain_group_rooms`、`brain_group_messages` 均不包含在核心 `schema_sql()` 中。启用对应持久化通道的宿主应在部署或建表阶段显式执行 `brain_schema_sql(dialect)` 与 `brain_group_schema_sql(dialect)`：
 
 ```python
 from agent_core.brain.channel import brain_schema_sql
+from agent_core.brain.group import brain_group_schema_sql
 
-statements = brain_schema_sql('sqlite')  # 返回独立 DDL 语句元组；也支持 'mysql'
+channel_statements = brain_schema_sql('sqlite')        # 也支持 'mysql'
+group_statements = brain_group_schema_sql('sqlite')    # 也支持 'mysql'
 ```
 
 ---

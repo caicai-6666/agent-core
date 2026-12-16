@@ -289,10 +289,56 @@ class BrainChannelConfig(BaseModel):
         return value
 
 
+class BrainGroupChannelConfig(BaseModel):
+    """主 Agent 跨平台多群协作通道（agent-group）配置。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    enabled: bool = Field(default=True, strict=True, description='是否启用多群协作后台拉取与群工具能力。')
+    poll_interval_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False, description='空闲跨群聚合拉取间隔（秒）。')
+    retry_interval_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False, description='拉取失败退避重试间隔（秒）。')
+    room_sync_interval_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False, description='定期同步全量群清单与成员快照间隔（秒）。')
+    max_batch: int = Field(default=20, ge=1, le=100, strict=True, description='单次聚合 pull 的最大消息条数。')
+    max_inline_messages_per_room: int = Field(
+        default=15,
+        ge=1,
+        le=100,
+        strict=True,
+        description='开场或工具读取渲染时，单个群最多直接展开的未读消息条数；超出部分自动折叠提示回查历史。',
+    )
+    max_pre_send_deferrals_per_room: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        strict=True,
+        description='单轮执行内，针对同一目标群的发前同群未读门禁最多暂缓发送次数（0 表示关闭发前暂缓，防热闹群活锁）。',
+    )
+    auto_sync_before_send: bool = Field(
+        default=True,
+        strict=True,
+        description='调用 send_group_message 前是否先执行极速单群 pull(room_ids=[room_id]) 对齐最新发言。',
+    )
+    message_id_prefix: StrictStr = Field(
+        default='msg_grp_',
+        min_length=1,
+        max_length=32,
+        description='生成群聊上行 message_id 的前缀（匹配 ^[A-Za-z][A-Za-z0-9_-]*$）。',
+    )
+
+    @field_validator('message_id_prefix')
+    @classmethod
+    def _validate_group_prefix(cls, value: str) -> str:
+        _require_clean_identifier(value, label='message_id_prefix')
+        if not _MESSAGE_PREFIX_RE.match(value):
+            raise ValueError('message_id_prefix 须以字母开头，仅含字母、数字、下划线或短横线')
+        return value
+
+
 __all__ = [
     'BRAIN_DEFAULT_BUILTIN_NAMES',
     'BrainAgentConfig',
     'BrainChannelConfig',
+    'BrainGroupChannelConfig',
     'BrainMemoryConfig',
     'BrainMemoryMode',
     'BrainMemoryReasoningEffort',

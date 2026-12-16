@@ -19,12 +19,17 @@ from .agent import create_brain_agent
 from .config import (
     BrainAgentConfig,
     BrainChannelConfig,
+    BrainGroupChannelConfig,
     BrainMemoryConfig,
     BrainRuntimeConfig,
     BrainSkillsConfig,
     MiddlewareClientConfig,
 )
-from .context import build_background_wakeup_turn_inputs, build_ops_message_turn_inputs
+from .context import (
+    build_background_wakeup_turn_inputs,
+    build_dual_inbox_turn_inputs,
+    build_ops_message_turn_inputs,
+)
 from .guard import BrainInboxGuard, InboxSource
 from .prompt import (
     BRAIN_HEARTBEAT_MESSAGE,
@@ -35,6 +40,7 @@ from .prompt import (
 from .skills import BrainSkillStore, HardSkillToolRegistry, HardSkillToolSpec
 
 if TYPE_CHECKING:
+    from .group.service import BrainGroupChannelService, GroupInboxSource
     from .memory import BrainMemoryService
 
 logger = logging.getLogger(__name__)
@@ -63,6 +69,7 @@ class BrainRuntime:
         models_factory: Callable[[], tuple[Models, Sequence[Callable[[], Any]]]] | None = None,
         get_models_and_settings: Callable[[], Awaitable[tuple[Models, RuntimeSettings]]] | None = None,
         inbox: InboxSource | None = None,
+        group_inbox: GroupInboxSource | None = None,
         skills: BrainSkillsConfig | None = None,
         skill_store: BrainSkillStore | None = None,
         hard_skill_tools: HardSkillToolRegistry | Sequence[HardSkillToolSpec] | None = None,
@@ -70,10 +77,13 @@ class BrainRuntime:
         memory_service: BrainMemoryService | None = None,
         memory_client_factory: Callable[[dict[str, Any], str], Any] | None = None,
         channel: BrainChannelConfig | None = None,
+        group_channel: BrainGroupChannelConfig | None = None,
         middleware: MiddlewareClientConfig | None = None,
         middleware_session: Any = None,
         channel_repository: Any = None,
+        group_channel_repository: Any = None,
         middleware_client: Any = None,
+        group_middleware_client: Any = None,
         extra_capabilities: Sequence[str] = (),
         has_external_side_effect: Callable[[], bool] | None = None,
         on_idle: Callable[[], Awaitable[None]] | None = None,
@@ -104,6 +114,7 @@ class BrainRuntime:
         self._models_factory = models_factory
         self._get_models_and_settings = get_models_and_settings
         self._inbox = inbox
+        self._group_inbox: Any = group_inbox
         self._skill_store: BrainSkillStore | None = None
         if skill_store is not None:
             if skills is not None:
@@ -144,18 +155,32 @@ class BrainRuntime:
             )
             self._owns_memory_service = True
         self._ops_channel: Any = None
+        self._group_channel: BrainGroupChannelService | None = None
         self._middleware_session: Any = None
         self._owns_middleware_session = False
-        if channel is not None:
+
+        if channel is not None or group_channel is not None:
             if middleware is None:
-                raise ValueError('启用 channel=BrainChannelConfig(...) 时必须同时提供 middleware=MiddlewareClientConfig(...)')
+                raise ValueError('启用 channel 或 group_channel 时必须同时提供 middleware=MiddlewareClientConfig(...)')
+            from .channel.middleware import MiddlewareSessionService
+
+            if middleware_session is not None:
+                self._middleware_session = middleware_session
+                self._owns_middleware_session = False
+            else:
+                self._middleware_session = MiddlewareSessionService(middleware, client=middleware_client)
+                self._owns_middleware_session = True
+        elif middleware is not None:
+            raise ValueError('提供 middleware=MiddlewareClientConfig(...) 时必须同时配置 channel 或 group_channel')
+
+        if channel is not None:
+            assert middleware is not None
             if inbox is not None:
                 raise ValueError('启用 channel=BrainChannelConfig(...) 时将自动托管持久化收件箱，不能同时传入自定义 inbox')
             from .channel import (
                 BrainChannelFileStore,
                 BrainOpsChannelService,
                 InMemoryBrainChannelRepository,
-                MiddlewareSessionService,
                 MySQLBrainChannelRepository,
                 SQLiteBrainChannelRepository,
             )
@@ -171,35 +196,64 @@ class BrainRuntime:
             else:
                 repo = InMemoryBrainChannelRepository()
 
-            if middleware_session is not None:
-                session_svc = middleware_session
-                self._owns_middleware_session = False
-            else:
-                session_svc = MiddlewareSessionService(middleware, client=middleware_client)
-                self._owns_middleware_session = True
-            self._middleware_session = session_svc
-
             file_store = BrainChannelFileStore(channel.storage_dir)
             self._ops_channel = BrainOpsChannelService(
                 repository=repo,
                 file_store=file_store,
-                session=session_svc,
+                session=self._middleware_session,
                 middleware_config=middleware,
                 channel_config=channel,
                 client=middleware_client,
                 on_new_inbound=self.notify_new_messages,
             )
             self._inbox = self._ops_channel.inbox
-        elif middleware is not None:
-            raise ValueError('提供 middleware=MiddlewareClientConfig(...) 时必须同时配置 channel=BrainChannelConfig(...)')
+
+        if group_channel is not None:
+            assert middleware is not None
+            if group_inbox is not None:
+                raise ValueError('启用 group_channel=BrainGroupChannelConfig(...) 时将自动托管群收件箱，不能同时传入自定义 group_inbox')
+            from .group import (
+                BrainGroupChannelService,
+                InMemoryBrainGroupRepository,
+                MySQLBrainGroupRepository,
+                SQLiteBrainGroupRepository,
+            )
+
+            if group_channel_repository is not None:
+                group_repo = group_channel_repository
+            elif isinstance(storage, SQLiteStorage):
+                group_repo = SQLiteBrainGroupRepository(storage)
+            elif storage is not None and hasattr(storage, 'pool'):
+                group_repo = MySQLBrainGroupRepository(storage)
+            elif storage_factory is not None:
+                raise ValueError('使用 storage_factory 懒连接存储并启用 group_channel 时，必须显式提供 group_channel_repository')
+            else:
+                group_repo = InMemoryBrainGroupRepository()
+
+            self._group_channel = BrainGroupChannelService(
+                repository=group_repo,
+                session=self._middleware_session,
+                middleware_config=middleware,
+                group_config=group_channel,
+                client=group_middleware_client,
+                on_wakeup_inbound=self.notify_new_messages,
+            )
+            self._group_inbox = self._group_channel.inbox
+
         self._extra_capabilities = tuple(extra_capabilities)
         self._has_external_side_effect = has_external_side_effect
         self._on_idle = on_idle
 
-        # 统一基于最终解析后的 self._inbox（含 channel 自动托管的 PersistentOpsInbox）构造守卫，避免被空入参覆盖。
+        # 统一基于最终解析后的双收件箱构造守卫，兼顾单私聊、单群聊与双邮箱场景。
+        max_deferrals = group_channel.max_pre_send_deferrals_per_room if group_channel is not None else 2
         self._inbox_guard: BrainInboxGuard | None = (
-            BrainInboxGuard(self._inbox, max_mid_turn_absorbs=runtime_config.max_mid_turn_absorbs)
-            if self._inbox is not None
+            BrainInboxGuard(
+                self._inbox,
+                group_inbox=self._group_inbox,
+                max_mid_turn_absorbs=runtime_config.max_mid_turn_absorbs,
+                max_pre_send_deferrals_per_room=max_deferrals,
+            )
+            if (self._inbox is not None or self._group_inbox is not None)
             else None
         )
         self._agent: Agent | None = None
@@ -230,6 +284,10 @@ class BrainRuntime:
         return self._ops_channel
 
     @property
+    def group_channel(self) -> BrainGroupChannelService | None:
+        return self._group_channel
+
+    @property
     def middleware_session(self) -> Any:
         return self._middleware_session
 
@@ -241,8 +299,13 @@ class BrainRuntime:
         """收到新下行消息时立即唤醒后台协调循环。"""
         self._wake_event.set()
 
+    def _has_wakeup_inbox(self) -> bool:
+        ops_wake = bool(self._inbox is not None and self._inbox.peek_unread())
+        group_wake = bool(self._group_inbox is not None and self._group_inbox.peek_wakeup_unread())
+        return ops_wake or group_wake
+
     def _has_unread_inbox(self) -> bool:
-        return bool(self._inbox is not None and self._inbox.peek_unread())
+        return self._has_wakeup_inbox()
 
     def _describe_capabilities(self) -> tuple[str, ...]:
         caps = ['工作区与自我定时提醒']
@@ -252,18 +315,28 @@ class BrainRuntime:
             caps.append('长期认知与经验记忆（全局认知画像、认知沉淀、工作轨迹归档与语义召回）')
         if self._ops_channel is not None:
             caps.append('ops-platform 双向消息/提案发送与 PDF 阅览')
+        if self._group_channel is not None:
+            caps.append('跨平台多群协作（查看所属群、群聊收发与历史回查）')
         for item in self._extra_capabilities:
             stripped = item.strip()
             if stripped and stripped not in caps:
                 caps.append(stripped)
         return tuple(caps)
 
-    def _build_turn_context(self, *, wakeup_reason: BrainWakeupReason, message_count: int = 0) -> BrainTurnContext:
-        summary = (
-            f'本次新拉取 {message_count} 条来自 ops-platform 开发者的未读消息'
-            if wakeup_reason == 'ops_message' and message_count > 0
-            else ''
-        )
+    def _build_turn_context(
+        self,
+        *,
+        wakeup_reason: BrainWakeupReason,
+        ops_count: int = 0,
+        group_count: int = 0,
+    ) -> BrainTurnContext:
+        summary = ''
+        if wakeup_reason == 'ops_message' and ops_count > 0:
+            summary = f'本次新拉取 {ops_count} 条来自 ops-platform 开发者的未读消息'
+        elif wakeup_reason == 'group_message' and group_count > 0:
+            summary = f'本次唤醒拉取 {group_count} 条跨平台协作群动态'
+        elif wakeup_reason == 'ops_and_group_message':
+            summary = f'本次同时拉取 {ops_count} 条开发者私聊与 {group_count} 条协作群动态'
         return BrainTurnContext(
             wakeup_reason=wakeup_reason,
             wakeup_summary=summary,
@@ -317,11 +390,13 @@ class BrainRuntime:
                 skill_store=self._skill_store,
                 memory_store=self._memory_service,
                 ops_channel=self._ops_channel,
+                group_channel=self._group_channel,
                 tool_hooks=self._tool_hooks,
                 dynamic_context_provider=self._dynamic_context_provider,
                 has_skills=self._skill_store is not None,
                 has_memory=self._memory_service is not None,
                 has_channel=self._ops_channel is not None,
+                has_group_channel=self._group_channel is not None,
             )
             if self._memory_service is not None and callable(getattr(self._memory_service, 'bind_repository_provider', None)):
                 # 严格通过 agent.repository(...) 绑定任务树仓库，复用 workspace_retention='latest' 单一事实来源。
@@ -343,14 +418,23 @@ class BrainRuntime:
             self._scheduler = scheduler
             return agent, scheduler
 
-    async def _requeue_batch_if_supported(self, batch: Sequence[Any]) -> None:
-        requeue_fn = getattr(self._inbox, 'requeue', None)
-        if not callable(requeue_fn) or not batch:
-            return
-        ids = [item.message_id for item in batch]
-        res = requeue_fn(ids)
-        if inspect.isawaitable(res):
-            await res
+    async def _requeue_batch_if_supported(
+        self,
+        ops_batch: Sequence[Any],
+        group_batch: Sequence[Any] = (),
+    ) -> None:
+        if ops_batch and self._inbox is not None:
+            requeue_fn = getattr(self._inbox, 'requeue', None)
+            if callable(requeue_fn):
+                res = requeue_fn([item.message_id for item in ops_batch])
+                if inspect.isawaitable(res):
+                    await res
+        if group_batch and self._group_inbox is not None:
+            group_requeue_fn = getattr(self._group_inbox, 'requeue', None)
+            if callable(group_requeue_fn):
+                res = group_requeue_fn([item.message_id for item in group_batch])
+                if inspect.isawaitable(res):
+                    await res
 
     def _compute_transient_backoff(self) -> float:
         exponent = max(0, self._consecutive_transient_failures - 1)
@@ -358,23 +442,48 @@ class BrainRuntime:
         return min(self._runtime_config.transient_retry_max_seconds, delay)
 
     async def run_inbox_turn_once(self) -> bool:
-        """单飞消费当前收件箱未读消息并驱动主 Agent 完成一轮处理；无消息返回 False。"""
-        if self._closed or self._inbox is None:
+        """单飞消费双邮箱待唤醒消息及已缓冲旁听消息；无强唤醒消息返回 False。"""
+        if self._closed or (self._inbox is None and self._group_inbox is None):
             return False
         async with self._turn_lock:
-            if self._closed or not self._inbox.peek_unread():
+            if self._closed or not self._has_wakeup_inbox():
                 return False
 
             agent, _ = await self._ensure_agent()
-            batch = await self._inbox.consume_unread()
-            if not batch:
+            ops_batch = await self._inbox.consume_unread() if self._inbox is not None else ()
+            group_batch = await self._group_inbox.consume_unread() if self._group_inbox is not None else ()
+            if not ops_batch and not group_batch:
                 return False
 
-            question, supplemental = build_ops_message_turn_inputs(
-                batch,
-                context=self._build_turn_context(wakeup_reason='ops_message', message_count=len(batch)),
+            if ops_batch and group_batch:
+                wakeup_reason: BrainWakeupReason = 'ops_and_group_message'
+            elif group_batch:
+                wakeup_reason = 'group_message'
+            else:
+                wakeup_reason = 'ops_message'
+
+            max_inline = (
+                self._group_channel.config.max_inline_messages_per_room
+                if self._group_channel is not None
+                else 15
             )
-            sent_before = self._ops_channel.outbound_sent_count if self._ops_channel is not None else 0
+            turn_ctx = self._build_turn_context(
+                wakeup_reason=wakeup_reason,
+                ops_count=len(ops_batch),
+                group_count=len(group_batch),
+            )
+            if group_batch:
+                question, supplemental = build_dual_inbox_turn_inputs(
+                    ops_messages=ops_batch,
+                    group_messages=group_batch,
+                    context=turn_ctx,
+                    max_inline_messages_per_room=max_inline,
+                )
+            else:
+                question, supplemental = build_ops_message_turn_inputs(ops_batch, context=turn_ctx)
+
+            ops_sent_before = self._ops_channel.outbound_sent_count if self._ops_channel is not None else 0
+            group_sent_before = self._group_channel.outbound_sent_count if self._group_channel is not None else 0
             try:
                 await agent.run(
                     question,
@@ -383,19 +492,24 @@ class BrainRuntime:
                     supplemental=supplemental,
                 )
             except asyncio.CancelledError:
-                await self._requeue_batch_if_supported(batch)
+                await self._requeue_batch_if_supported(ops_batch, group_batch)
                 raise
             except Exception:
-                # 仅在调用方开启重试且本轮尚无不可回滚外部副作用时重入队并退避。
+                # 仅在调用方开启重试且本轮尚无不可回滚外部副作用（私聊/群聊均未发出）时双批次安全重入队。
                 if self._runtime_config.requeue_on_transient_failure:
-                    sent_in_turn = (
-                        self._ops_channel is not None and self._ops_channel.outbound_sent_count > sent_before
+                    ops_sent_in_turn = (
+                        self._ops_channel is not None and self._ops_channel.outbound_sent_count > ops_sent_before
                     )
-                    has_side_effect = sent_in_turn or bool(
-                        self._has_external_side_effect is not None and self._has_external_side_effect()
+                    group_sent_in_turn = (
+                        self._group_channel is not None and self._group_channel.outbound_sent_count > group_sent_before
+                    )
+                    has_side_effect = (
+                        ops_sent_in_turn
+                        or group_sent_in_turn
+                        or bool(self._has_external_side_effect is not None and self._has_external_side_effect())
                     )
                     if not has_side_effect:
-                        await self._requeue_batch_if_supported(batch)
+                        await self._requeue_batch_if_supported(ops_batch, group_batch)
                         self._consecutive_transient_failures += 1
                 raise
 
@@ -458,13 +572,15 @@ class BrainRuntime:
             await self._middleware_session.start()
         if self._ops_channel is not None:
             await self._ops_channel.start()
+        if self._group_channel is not None:
+            await self._group_channel.start()
 
         sync_fn = getattr(self._inbox, 'sync_from_repository', None)
-        if callable(sync_fn):
+        if callable(sync_fn) and self._ops_channel is None:
             unread_count = await sync_fn()
             if unread_count:
                 self.notify_new_messages()
-        elif self._has_unread_inbox():
+        if self._has_wakeup_inbox():
             self.notify_new_messages()
 
         self._loop_task = asyncio.create_task(self._run_loop(), name='brain-runtime-coordinator')
@@ -474,13 +590,13 @@ class BrainRuntime:
             self._wake_event.clear()
             transient_backoff = 0.0
             try:
-                while not self._closed and self._has_unread_inbox():
+                while not self._closed and self._has_wakeup_inbox():
                     processed = await self.run_inbox_turn_once()
                     if not processed:
                         break
                 if not self._closed:
                     await self.run_scheduler_tick_once()
-                if not self._closed and not self._has_unread_inbox():
+                if not self._closed and not self._has_wakeup_inbox():
                     await self._maybe_run_background_evolve()
                     if self._on_idle is not None:
                         await self._on_idle()
@@ -497,7 +613,7 @@ class BrainRuntime:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._close_event.wait(), timeout=transient_backoff)
                 continue
-            if self._has_unread_inbox():
+            if self._has_wakeup_inbox():
                 continue
 
             with suppress(TimeoutError):
@@ -530,6 +646,10 @@ class BrainRuntime:
                 await agent.close(graceful=True, timeout=timeout)
             except Exception as exc:
                 logger.warning('关闭 Brain Agent 实例异常：error_type=%s', type(exc).__name__)
+
+        if self._group_channel is not None:
+            with suppress(Exception):
+                await self._group_channel.close()
 
         if self._ops_channel is not None:
             with suppress(Exception):

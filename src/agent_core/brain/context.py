@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictStr, model_validator
 
@@ -14,6 +14,9 @@ from .prompt import (
     BrainTurnContext,
     build_brain_turn_supplemental,
 )
+
+if TYPE_CHECKING:
+    from .group.models import GroupIncomingMessage
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 DEFAULT_QUOTE_EXCERPT_MAX_CHARS = 150
@@ -276,6 +279,41 @@ def build_ops_message_turn_inputs(
     return question, supplemental
 
 
+def build_dual_inbox_turn_inputs(
+    *,
+    ops_messages: Sequence[InboxIncomingMessage] = (),
+    group_messages: Sequence[GroupIncomingMessage] = (),
+    context: BrainTurnContext | None = None,
+    max_inline_messages_per_room: int = 15,
+) -> tuple[str, str]:
+    """组装 1:1 开发者私聊与跨平台协作群双邮箱开场输入的 `(question, supplemental)`。"""
+    if ops_messages and not group_messages:
+        return build_ops_message_turn_inputs(ops_messages, context=context)
+    if not ops_messages and not group_messages:
+        raise ValueError('ops_messages 与 group_messages 不能同时为空')
+
+    from .group.context import render_group_messages_batch
+
+    blocks: list[str] = []
+    if ops_messages:
+        blocks.append(
+            '## 【开发者私聊 · 仅开发者可见】\n\n'
+            + render_ops_messages_batch(ops_messages, mode='initial')
+        )
+    if group_messages:
+        blocks.append(
+            '## 【跨平台协作群 · 全员可见】\n\n'
+            + render_group_messages_batch(
+                group_messages,
+                mode='initial',
+                max_inline_messages_per_room=max_inline_messages_per_room,
+            )
+        )
+    question = '\n\n---\n\n'.join(blocks)
+    supplemental = build_brain_turn_supplemental(context)
+    return question, supplemental
+
+
 def build_background_wakeup_turn_inputs(
     *,
     prompt: str = BRAIN_HEARTBEAT_MESSAGE,
@@ -305,6 +343,7 @@ __all__ = [
     'OpsMessageSender',
     'OpsQuotedMessage',
     'build_background_wakeup_turn_inputs',
+    'build_dual_inbox_turn_inputs',
     'build_ops_message_turn_inputs',
     'format_beijing_minute',
     'format_beijing_time',

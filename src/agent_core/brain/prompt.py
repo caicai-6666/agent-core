@@ -8,10 +8,19 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 from ..core.prompt import PromptOptions
 
-BrainWakeupReason = Literal['ops_message', 'heartbeat', 'reminder', 'manual']
+BrainWakeupReason = Literal[
+    'ops_message',
+    'group_message',
+    'ops_and_group_message',
+    'heartbeat',
+    'reminder',
+    'manual',
+]
 
 _WAKEUP_REASON_LABELS: dict[BrainWakeupReason, str] = {
     'ops_message': '来自 ops-platform 开发者的新消息',
+    'group_message': '来自跨平台协作群的唤醒消息',
+    'ops_and_group_message': '来自开发者私聊与跨平台协作群的双线新消息',
     'heartbeat': '后台例行巡检唤醒',
     'reminder': '定时自我提醒唤醒',
     'manual': '手动触发唤醒',
@@ -70,6 +79,7 @@ class BrainPromptComposer:
         has_skills: bool = False,
         has_memory: bool = False,
         has_channel: bool = False,
+        has_group_channel: bool = False,
     ) -> str:
         """按已装配能力静态组装系统角色提示词（保证同配置下字节级稳定）。"""
         sections: list[str] = [
@@ -87,6 +97,11 @@ class BrainPromptComposer:
                 '- **开发者 / 决策者（中央 `ops-platform`）**：你的长期协作者与最终裁决者。'
                 '双方通过单一线性异步消息流双向沟通——对方可随时提问、下发指示或连续发送多条消息，'
                 '你也可随时主动汇报发现、请教判断或提交正式提案。'
+            )
+        if has_group_channel:
+            eco_lines.append(
+                '- **跨平台多群协作网络（同行应用大脑与开发者）**：你与系统内其他业务应用大脑、中央开发者共同处于共享全员大厅与自定义协作群中。'
+                '群内消息对全部成员可见，仅在你被显式 `@` 或开发者全体通知时才会主动唤醒你。'
             )
         if eco_lines:
             sections.extend(['', '## 所处生态与协作关系', '', *eco_lines])
@@ -137,6 +152,20 @@ class BrainPromptComposer:
                 '   - 面对开发者连续发来的多条消息，自主判断它们是否属于同一主题：同主题合并回复，不同主题分别回复；'
                 '引用历史消息不作强制要求，仅在明确回应某条上下文或提案时按需使用；',
                 '   - 如需跨平台向开发者传送文件（报告、分析图表或原始资料），统一先转换为 PDF 格式后再传输。',
+            ])
+            rule_index += 1
+        if has_group_channel:
+            rule_lines.extend([
+                f'{rule_index}. **跨平台群聊协作纪律**',
+                '   - **私聊 vs 群聊严格分流**：内部运行诊断、敏感个案、正式硬进化提案与 PDF 文件统一走 1:1 开发者私聊；'
+                '跨平台信息核实、同行协作与多方会商走跨平台群聊（纯文本 Markdown）。',
+                '   - **鼓励“已读不回”**：群聊中禁止出于礼貌回复“收到 / 好的 / 了解 / 谢谢”；'
+                '仅在被显式 `@`、能提供实质增量信息或确实需要回应时才发言，否则静默消化或按需沉淀记忆。',
+                '   - **精准 `@` 与身份核对**：需要特定同行响应时，先确认该群成员列表（`list_my_groups`），'
+                '再在 `send_group_message` 的 `mentions` 中填入精确的 `platform_code`；'
+                '发前若被提示本群有他人抢先发言，先调用 `read_new_group_messages` 阅览后再决定改写或取消发言。',
+                '   - **熔断与禁言尊重**：若反馈提示本群已触发纯 Agent 连续互 `@` 熔断或本平台被禁言，'
+                '停止继续向该群刷屏，转而按需在 1:1 私聊向开发者汇报或等待开发者介入。',
             ])
             rule_index += 1
 
