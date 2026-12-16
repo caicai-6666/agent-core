@@ -37,18 +37,19 @@ class EmbeddingProvider(Protocol):
 @dataclass(frozen=True)
 class Models:
     daily: ChatProvider
-    embedding: EmbeddingProvider
-    count_tokens: Callable
+    embedding: EmbeddingProvider | None = None
+    count_tokens: Callable | None = None
 
     def __post_init__(self):
-        for value, method in ((self.daily, 'create_chat_completion'),
-                              (self.embedding, 'embed')):
-            if not callable(getattr(value, method, None)):
-                raise TypeError(f'必须提供模型接口 {method}')
+        if not callable(getattr(self.daily, 'create_chat_completion', None)):
+            raise TypeError('必须提供模型接口 create_chat_completion')
         if not callable(self.count_tokens):
             raise TypeError('必须提供与日常模型匹配的 token 计数器')
-        if not self.embedding.space_id or type(self.embedding.dimensions) is not int or self.embedding.dimensions < 1:
-            raise ValueError('Embedding 必须声明空间标识和正整数维度')
+        if self.embedding is not None:
+            if not callable(getattr(self.embedding, 'embed', None)):
+                raise TypeError('必须提供模型接口 embed')
+            if not self.embedding.space_id or type(self.embedding.dimensions) is not int or self.embedding.dimensions < 1:
+                raise ValueError('Embedding 必须声明空间标识和正整数维度')
 
 
 def vllm_counter(settings: MLLMSettings):

@@ -34,6 +34,8 @@ def digest(text):
 
 class Memory:
     def __init__(self, repository, embedding):
+        if embedding is None:
+            raise ValueError('启用内置记忆需要提供 Models.embedding')
         self.repository, self.embedding = repository, embedding
 
     async def vectors(self, texts, purpose):

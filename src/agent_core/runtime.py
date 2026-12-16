@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Literal
 
-from .agent import Agent, _validate_close_options
+from .agent import Agent, _validate_auto_index_memory, _validate_close_options
 from .core.prompt import PromptOptions
 from .core.tool import BaseTool, RegisteredTool, ToolRegistry, build_builtin_registrations
 from .core.tool.hooks import normalize_tool_hooks
@@ -73,6 +73,7 @@ class TreeAgent:
                 tool_hooks=dict(session.tool_hooks) if session.tool_hooks else None,
                 prompt_options=session.prompt_options,
                 dynamic_context_provider=session.dynamic_context_provider,
+                auto_index_memory=session.auto_index_memory,
             )
             self._session = session
         return session
@@ -154,16 +155,22 @@ class AgentRuntime:
     """模型与运行配置共享，每个数据库适配器独立管理同名的树和驻留容量。"""
     def __init__(self, *, models, database=None, capacity=100, ttl_seconds=1800,
                  legacy_owner=None, settings=None, options=None, file_note_authorize=None,
-                 lease_seconds: float = 300.0):
+                 lease_seconds: float = 300.0, auto_index_memory: bool | None = None):
         self.database = database
         # 新接口在数据库内使用固定命名空间；可显式绑定旧版 owner 来接续现存树。
         self._owner = 'agent-core:trees' if legacy_owner is None else legacy_owner
         if not self._owner.strip():
             raise ValueError('旧版 owner 不能为空')
+        auto_index_memory = _validate_auto_index_memory(auto_index_memory)
+        if auto_index_memory is True and models.embedding is None:
+            raise ValueError('启用内置记忆工具或 auto_index_memory=True 时必须提供 Models.embedding')
         self.lease_seconds = validate_lease_seconds(lease_seconds)
         self.owner_id = new_tree_id()
+        # AgentRuntime 始终通过托管会话运行（按每个树实例的 tools 决定是否启用内置记忆），
+        # 因此内部引擎关闭默认 memory_tools，避免无 embedding 时初始化被误拦。
         self._engine_options = dict(models=models,session_capacity=capacity,session_ttl_seconds=ttl_seconds,
-                                    settings=settings,options=options,reminder_tools=True,
+                                    settings=settings,options=options,memory_tools=False,
+                                    auto_index_memory=auto_index_memory,reminder_tools=True,
                                     file_note_authorize=file_note_authorize,
                                     lease_seconds=self.lease_seconds,owner_id=self.owner_id)
         self._engines = {}
@@ -188,7 +195,8 @@ class AgentRuntime:
 
     async def _restore_session(self, engine, tree_id, role, tools, mode, heartbeat=None, *,
                                guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
-                               dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
+                               dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+                               auto_index_memory: bool | None = None):
         repo, tree = await self._metadata(engine,tree_id)
         if mode is None:
             policy = await repo.storage.read(repo.scope,'runtime_session')
@@ -196,12 +204,13 @@ class AgentRuntime:
         return await engine.sessions._open(self._owner,tree_id,'persistent',mode,ContextInjection(),
             tools=tools,role=role,retention=tree.get('workspace_retention','per_node'),heartbeat=heartbeat,
             guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
-            dynamic_context_provider=dynamic_context_provider)
+            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory)
 
     async def create(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode='queue',
                      workspace_retention='per_node', heartbeat: SchedulerSettings | None = None,
                      guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
-                     dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
+                     dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+                     auto_index_memory: bool | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
@@ -209,6 +218,7 @@ class AgentRuntime:
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
         if dynamic_context_provider is not None and not callable(dynamic_context_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
         if workspace_retention not in ('per_node','latest'):
@@ -219,13 +229,14 @@ class AgentRuntime:
         session = await engine.sessions._open(owner,tree_id,'persistent' if persist_new_nodes else 'memory',
             execution_mode,ContextInjection(),tools=tools,role=role,retention=workspace_retention,create=True,
             heartbeat=heartbeat,guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
-            dynamic_context_provider=dynamic_context_provider)
+            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory)
         return TreeAgent(self,session,tree_id)
 
     async def restore(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode=None,
                       start_node_id=None, heartbeat: SchedulerSettings | None = None,
                       guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
-                      dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None):
+                      dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
+                      auto_index_memory: bool | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
@@ -233,6 +244,7 @@ class AgentRuntime:
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
         if dynamic_context_provider is not None and not callable(dynamic_context_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
         if persist_new_nodes:
@@ -241,7 +253,8 @@ class AgentRuntime:
             session = await self._restore_session(engine,tree_id,role,tools,execution_mode,heartbeat,
                                                   guidance_factory=guidance_factory,tool_hooks=tool_hooks,
                                                   prompt_options=prompt_options,
-                                                  dynamic_context_provider=dynamic_context_provider)
+                                                  dynamic_context_provider=dynamic_context_provider,
+                                                  auto_index_memory=auto_index_memory)
         else:
             if heartbeat is not None:
                 raise ValueError('分身使用本体的心跳策略')
@@ -252,7 +265,8 @@ class AgentRuntime:
             context = await repo.context(node)
             session = await engine.sessions._open(self._owner,new_tree_id(),'fork','queue' if execution_mode is None else execution_mode,
                 context,reminders=repo,tools=tools,role=role,guidance_factory=guidance_factory,tool_hooks=tool_hooks,
-                prompt_options=prompt_options,dynamic_context_provider=dynamic_context_provider)
+                prompt_options=prompt_options,dynamic_context_provider=dynamic_context_provider,
+                auto_index_memory=auto_index_memory)
         return TreeAgent(self,session,tree_id)
 
     async def tree(self, tree_id: str, *, database=None, include_display: bool = True):

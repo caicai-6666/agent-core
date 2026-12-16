@@ -226,6 +226,7 @@ class Session:
         self.tool_hooks = ()
         self.prompt_options = None
         self.dynamic_context_provider = None
+        self.auto_index_memory = None
         self._scheduler = None
         self.managed_heartbeat = None
         self._reminder_repository = reminder_repository
@@ -523,7 +524,8 @@ class Session:
                 **({'_guidance_factory': self.guidance_factory} if self.guidance_factory is not None else {}),
                 **({'_tool_hooks': dict(self.tool_hooks)} if self.tool_hooks else {}),
                 **({'_prompt_options': self.prompt_options} if self.prompt_options is not None else {}),
-                **({'_dynamic_context_provider': self.dynamic_context_provider} if self.dynamic_context_provider is not None else {}))
+                **({'_dynamic_context_provider': self.dynamic_context_provider} if self.dynamic_context_provider is not None else {}),
+                **({'_auto_index_memory': self.auto_index_memory} if self.auto_index_memory is not None else {}))
             await ticket.finish('completed', result=result, recorder=recorder)
             return result
         except asyncio.CancelledError:
@@ -821,7 +823,8 @@ class Session:
                         **({'_guidance_factory': effective_guidance} if effective_guidance is not _UNSET else {}),
                         **({'_tool_hooks': dict(self.tool_hooks)} if self.tool_hooks else {}),
                         **({'_prompt_options': self.prompt_options} if self.prompt_options is not None else {}),
-                        **({'_dynamic_context_provider': self.dynamic_context_provider} if self.dynamic_context_provider is not None else {}))
+                        **({'_dynamic_context_provider': self.dynamic_context_provider} if self.dynamic_context_provider is not None else {}),
+                        **({'_auto_index_memory': self.auto_index_memory} if self.auto_index_memory is not None else {}))
                 except StorageConflict as error:
                     # 入队/领取竞争只在请求仍留队且确有版本竞争时重选；非竞争冲突（如历史工作区已释放）直接出队失败。
                     if not self._active.control.started:
@@ -981,7 +984,8 @@ class SessionRuntime:
 
     async def _open(self, owner, identifier, kind, mode, baseline, reminders=None, tools=(), *, role=None,
                     retention=None, create=False, heartbeat=None, guidance_factory=None, tool_hooks=None,
-                    prompt_options: PromptOptions | None = None, dynamic_context_provider=None):
+                    prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
+                    auto_index_memory: bool | None = None):
         if mode not in ('queue', 'interruptible') or not owner.strip() or not identifier.strip():
             raise ValueError('需要有效用户、会话标识和执行模式')
         if guidance_factory is not None and not callable(guidance_factory):
@@ -990,6 +994,14 @@ class SessionRuntime:
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
         if dynamic_context_provider is not None and not callable(dynamic_context_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        if auto_index_memory is not None and type(auto_index_memory) is not bool:
+            raise ValueError('auto_index_memory 必须为布尔值或 None')
+        effective_auto_index_memory = self.agent.auto_index_memory if auto_index_memory is None else auto_index_memory
+        selected = {tool for tool in tools if isinstance(tool, str)}
+        use_memory = bool(selected & {'search_memory', 'view_memory_query'}) if role is not None else self.agent.memory_tools
+        should_index = use_memory if effective_auto_index_memory is None else effective_auto_index_memory
+        if (use_memory or should_index) and self.agent.models.embedding is None:
+            raise ValueError('启用内置记忆工具或自动向量索引时必须提供 Models.embedding')
         effective_prompt_options = self.agent.prompt_options if prompt_options is None else prompt_options
         normalized_hooks = normalize_tool_hooks(tool_hooks)
         if heartbeat is not None:
@@ -1008,7 +1020,8 @@ class SessionRuntime:
                         or existing.role != role or existing.guidance_factory != guidance_factory
                         or existing.tool_hooks != normalized_hooks
                         or existing.prompt_options != effective_prompt_options
-                        or existing.dynamic_context_provider != dynamic_context_provider):
+                        or existing.dynamic_context_provider != dynamic_context_provider
+                        or existing.auto_index_memory != effective_auto_index_memory):
                     raise StorageConflict('同一会话已绑定其他形态或执行模式')
                 if heartbeat is not None and heartbeat != existing.managed_heartbeat:
                     raise StorageConflict('该树已绑定其他心跳策略')
@@ -1034,6 +1047,7 @@ class SessionRuntime:
             session.tool_hooks = normalized_hooks
             session.prompt_options = effective_prompt_options
             session.dynamic_context_provider = dynamic_context_provider
+            session.auto_index_memory = effective_auto_index_memory
             if kind == 'persistent':
                 policy_value = {'mode': mode}
                 if heartbeat is not None:
@@ -1077,25 +1091,31 @@ class SessionRuntime:
             return session
 
     async def persistent(self, *, owner, tree_id, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
-                         prompt_options: PromptOptions | None = None, dynamic_context_provider=None):
+                         prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
+                         auto_index_memory: bool | None = None):
         return await self._open(owner, tree_id, 'persistent', mode, ContextInjection(), tools=tools,
                                 guidance_factory=guidance_factory, tool_hooks=tool_hooks,
-                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider)
+                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
+                                auto_index_memory=auto_index_memory)
 
     async def memory(self, *, owner, context=None, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
-                     prompt_options: PromptOptions | None = None, dynamic_context_provider=None):
+                     prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
+                     auto_index_memory: bool | None = None):
         return await self._open(owner, new_tree_id(), 'memory', mode, context or ContextInjection(), tools=tools,
                                 guidance_factory=guidance_factory, tool_hooks=tool_hooks,
-                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider)
+                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
+                                auto_index_memory=auto_index_memory)
 
     async def fork(self, parent, *, task_id=None, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
-                   prompt_options: PromptOptions | None = None, dynamic_context_provider=None):
+                   prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
+                   auto_index_memory: bool | None = None):
         if parent.runtime is not self or parent.kind != 'persistent':
             raise ValueError('冻结分身必须绑定本运行时的持久会话')
         snapshot = await parent.snapshot(task_id)
         return await self._open(parent.owner, new_tree_id(), 'fork', mode, snapshot, self.agent.repository(parent.owner, parent.id),
                                 tools, guidance_factory=guidance_factory, tool_hooks=tool_hooks,
-                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider)
+                                prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
+                                auto_index_memory=auto_index_memory)
 
     async def get(self, *, owner, session_id):
         async with self._lock:

@@ -51,11 +51,17 @@ def _validate_close_options(graceful: bool, timeout: float) -> float:
     return float(timeout)
 
 
+def _validate_auto_index_memory(value: bool | None) -> bool | None:
+    if value is not None and type(value) is not bool:
+        raise ValueError('auto_index_memory 必须为布尔值或 None')
+    return value
+
+
 @dataclass(frozen=True)
 class ToolContext:
     repository: TaskRepository
     journal: PersistentJournal
-    memory: Memory
+    memory: Memory | None
 
 
 class AgentEvent(BaseModel):
@@ -74,7 +80,7 @@ class AgentEvent(BaseModel):
 class Agent:
     def __init__(self, *, models: Models, storage=None, role: str, settings=None, options=None,
                  tools=(), tool_factory=None, builtin_names=None, finish_task=None,
-                 memory_tools=True, reminder_tools=False,
+                 memory_tools=True, auto_index_memory: bool | None = None, reminder_tools=False,
                  file_note_tools: bool = False, file_note_authorize=None,
                  guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                  dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
@@ -84,6 +90,11 @@ class Agent:
             raise ValueError('必须提供业务角色提示词')
         if workspace_retention not in ('per_node', 'latest'):
             raise ValueError('workspace_retention 必须为 per_node 或 latest')
+        if type(memory_tools) is not bool:
+            raise ValueError('memory_tools 必须为布尔值')
+        self.auto_index_memory = _validate_auto_index_memory(auto_index_memory)
+        if (memory_tools or self.auto_index_memory is True) and models.embedding is None:
+            raise ValueError('启用内置记忆工具或 auto_index_memory=True 时必须提供 Models.embedding')
         if type(file_note_tools) is not bool:
             raise ValueError('file_note_tools 必须为布尔值')
         if file_note_authorize is not None and not callable(file_note_authorize):
@@ -148,7 +159,7 @@ class Agent:
                   supplemental='', publish=None, _events=None, _preview=False, _dispatch=None,
                   _repository=None, _control=None, _reminder_repository=None, _session_tools=(), _role=None,
                   _guidance_factory=_UNSET, _tool_hooks=_UNSET, _prompt_options: PromptOptions | None = None,
-                  _dynamic_context_provider=_UNSET,
+                  _dynamic_context_provider=_UNSET, _auto_index_memory=_UNSET,
                   created_at=None, advance_head: bool = True, _display=None, _event_sink=None):
         if self._closed:
             raise RuntimeError('Agent 已关闭')
@@ -163,6 +174,18 @@ class Agent:
         )
         if effective_dynamic_provider is not None and not callable(effective_dynamic_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        managed = _role is not None
+        custom = [tool for tool in _session_tools if not isinstance(tool, str)]
+        selected = {tool for tool in _session_tools if isinstance(tool, str)}
+        use_memory = bool(selected & {'search_memory', 'view_memory_query'}) if managed else self.memory_tools
+        effective_auto_index = (
+            self.auto_index_memory
+            if _auto_index_memory is _UNSET
+            else _validate_auto_index_memory(_auto_index_memory)
+        )
+        should_index_memory = use_memory if effective_auto_index is None else effective_auto_index
+        if (use_memory or should_index_memory) and self.models.embedding is None:
+            raise ValueError('启用内置记忆工具或自动向量索引时必须提供 Models.embedding')
         running = asyncio.current_task()
         self._running.add(running)
         journal = None
@@ -245,11 +268,14 @@ class Agent:
             context = await repository.context(task.parent_id)
             context = context.model_copy(update={'supplemental': supplemental or context.supplemental})
             request = request.model_copy(update={'created_at':task.created_at, 'context':context})
-            memory = Memory(repository, self.models.embedding)
+            # 仅在启用内置记忆检索、开启自动索引，或非托管 tool_factory 可用 embedding 时构造 Memory；
+            # 关闭内置记忆时严禁实例化或触发任何 embedding 读写。
+            memory = (
+                Memory(repository, self.models.embedding)
+                if (use_memory or should_index_memory or (self.tool_factory is not None and not managed and self.models.embedding is not None))
+                else None
+            )
             # 新树接口按实例精确装配；旧 Agent 调用保留原有的默认工具集合。
-            managed = _role is not None
-            custom = [tool for tool in _session_tools if not isinstance(tool,str)]
-            selected = {tool for tool in _session_tools if isinstance(tool,str)}
             entries = [*build_builtin_registrations(), build_progress_tool()]
             if managed:
                 entries = [tool for tool in entries if tool.name in selected]
@@ -259,7 +285,6 @@ class Agent:
                     raise ValueError('选择了不存在的内置工具')
                 entries = [entry for entry in entries if entry.name in self.builtin_names]
             use_reminders = bool(selected & {'create_reminder', 'list_reminders', 'delete_reminder'}) if managed else self.reminder_tools
-            use_memory = bool(selected & {'search_memory', 'view_memory_query'}) if managed else self.memory_tools
             use_file_notes = bool(selected & set(FILE_NOTE_TOOL_NAMES)) if managed else self.file_note_tools
             if use_reminders:
                 journal.reminders = Reminders(_reminder_repository or repository)
@@ -441,12 +466,13 @@ class Agent:
                 candidate.result = result.model_dump(mode='json')
                 journal.version = await repository.save(candidate, journal.version)
                 journal.task = candidate
-            # 向量缓存不是权威任务提交的一部分；失败可在下次检索时重建。
-            try:
-                await memory.index_task(journal.task)
-            except Exception as error:
-                journal.audit.append({'event':'embedding_deferred','error_type':type(error).__name__})
-                await recorder.record('memory.deferred', {'task_id':task.id})
+            if should_index_memory:
+                # 向量缓存不是权威任务提交的一部分；失败可在下次检索时重建。
+                try:
+                    await memory.index_task(journal.task)
+                except Exception as error:
+                    journal.audit.append({'event': 'embedding_deferred', 'error_type': type(error).__name__})
+                    await recorder.record('memory.deferred', {'task_id': task.id})
             if task.source == 'heartbeat' and result.delivery_error_type is None:
                 await repository.acknowledge_heartbeat(task.id)
             if owns_display:
