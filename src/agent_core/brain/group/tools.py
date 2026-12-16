@@ -168,6 +168,18 @@ def _render_group_error_feedback(title: str, execution: ToolExecution) -> ToolEx
     return with_feedback(execution, body)
 
 
+def _truncate_member_description(raw: object, *, max_chars: int = 160) -> str:
+    """将成员长篇职责说明压成单行摘要并截断至约 160 字，避免膨胀群列表上下文。"""
+    if not isinstance(raw, str):
+        return ''
+    compact = ' '.join(raw.split())
+    if not compact:
+        return ''
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 1].rstrip() + '…'
+
+
 def _render_list_groups_feedback(
     _arguments: ListMyGroupsArguments,
     execution: ToolExecution,
@@ -196,7 +208,8 @@ def _render_list_groups_feedback(
             member_parts: list[str] = []
             for m in members:
                 role_label = _ROLE_LABELS.get(m.get('role', ''), str(m.get('role', '')))
-                desc = f' — {m.get("description")}' if m.get('description') else ''
+                short_desc = _truncate_member_description(m.get('description'))
+                desc = f' — {short_desc}' if short_desc else ''
                 m_muted = '[禁言]' if m.get('muted') else ''
                 member_parts.append(f'`{m.get("platform_code")}`({m.get("name")} · {role_label}{m_muted}{desc})')
             lines.append('- **成员**：' + '；'.join(member_parts))

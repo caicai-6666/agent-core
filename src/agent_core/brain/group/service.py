@@ -816,19 +816,22 @@ class BrainGroupChannelService:
         last_room_sync = time.monotonic()
         while not self._closed:
             wait_seconds = self._group_config.poll_interval_seconds
+            stage = 'sync_once'
             try:
                 if self._session.get_access_token() is not None and self._client is not None:
                     now_mono = time.monotonic()
                     if now_mono - last_room_sync >= self._group_config.room_sync_interval_seconds:
+                        stage = 'sync_rooms'
                         await self.sync_rooms(include_dissolved=True)
                         last_room_sync = now_mono
+                    stage = 'sync_once'
                     await self.sync_once()
             except asyncio.CancelledError:
                 raise
             except GroupAuthError:
                 wait_seconds = min(self._group_config.retry_interval_seconds, 5.0)
             except Exception as exc:
-                logger.warning('群聊后台轮询周期异常：error_type=%s', type(exc).__name__)
+                logger.warning('群聊后台轮询周期异常：stage=%s error_type=%s', stage, type(exc).__name__)
                 wait_seconds = self._group_config.retry_interval_seconds
 
             if self._closed:

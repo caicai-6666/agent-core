@@ -23,7 +23,7 @@ class AgentGroupMemberSnapshot(BaseModel):
 
     platform_code: StrictStr = Field(min_length=1, max_length=64)
     name: StrictStr = Field(min_length=1, max_length=128)
-    description: StrictStr = Field(default='', max_length=512)
+    description: StrictStr = Field(default='')
     role: AgentGroupMemberRole
     muted: bool = False
 
