@@ -19,6 +19,7 @@ class SchedulerSettings(BaseModel):
     heartbeat_interval_seconds: int = Field(default=-1, strict=True)
     heartbeat_message: str = Field(default=HEARTBEAT_MESSAGE, min_length=1, pattern=r'\S')
     poll_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    reconcile_failed_heartbeat: bool = Field(default=False, strict=True)
 
     @field_validator('heartbeat_interval_seconds')
     @classmethod
@@ -115,6 +116,29 @@ class AgentScheduler:
         finally:
             session._pins -= 1
 
+    async def _reconcile_pending_heartbeat(self, repo, pending_task_id: str) -> bool:
+        """核查并自动确认已终止但未销账的 heartbeat_pending，防止失败心跳长期卡死后续巡检。"""
+        try:
+            task, _ = await repo.load(pending_task_id, include_workspace=False)
+        except KeyError:
+            logger.warning(
+                '检测到待确认心跳任务记录缺失，跳过自动释放：task_id=%s',
+                pending_task_id,
+            )
+            return False
+        if task.source != 'heartbeat' or task.status == 'generating':
+            return False
+        logger.warning(
+            '检测到未确认的已终止心跳任务，自动确认释放占位：task_id=%s status=%s',
+            pending_task_id,
+            task.status,
+        )
+        try:
+            await repo.acknowledge_heartbeat(pending_task_id)
+        except StorageConflict:
+            return False
+        return True
+
     async def _tick(self, session):
         repo = self.repository
         now = utc_now()
@@ -149,6 +173,10 @@ class AgentScheduler:
                 return
             heartbeat = await repo.storage.read(repo.scope, 'heartbeat')
             state = heartbeat.value if heartbeat else {}
+            if self.settings.reconcile_failed_heartbeat and state.get('heartbeat_pending'):
+                if await self._reconcile_pending_heartbeat(repo, state['heartbeat_pending']):
+                    heartbeat = await repo.storage.read(repo.scope, 'heartbeat')
+                    state = heartbeat.value if heartbeat else {}
             last = state.get('last_heartbeat_at')
             if last and (now - datetime.fromisoformat(last)).total_seconds() < interval:
                 return

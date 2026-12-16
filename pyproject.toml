@@ -17,6 +17,19 @@ Documentation = "https://github.com/caicai-6666/agent-core/blob/main/description
 [project.optional-dependencies]
 mysql = ["asyncmy>=0.2.9,<0.3"]
 pdf = ["pymupdf>=1.25,<2", "Pillow>=10"]
+brain-memory = [
+    "hy-memory>=2.0.17,<3",
+]
+brain-ops = [
+    "pymupdf>=1.25,<2",
+    "Pillow>=10",
+    "markdown>=3.7,<4",
+    "weasyprint>=63,<69",
+    "PyYAML>=6,<7",
+]
+brain = [
+    "agent-core[brain-memory,brain-ops]",
+]
 
 test = ["pytest>=8", "pytest-asyncio>=0.24", "build>=1", "pymupdf>=1.25,<2", "Pillow>=10"]
 

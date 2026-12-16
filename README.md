@@ -8,15 +8,19 @@ Python 3.11+。库不读取 `.env`，不依赖知识沉淀后端，调用方提�
 
 ```bash
 pip install "agent-core @ git+https://github.com/caicai-6666/agent-core.git@main"
-# 需要内置通用 PDF 查看工具（view_pdf）时额外安装 pdf 可选依赖：
-pip install "agent-core[pdf] @ git+https://github.com/caicai-6666/agent-core.git@main"
+# 需要内置通用 PDF 查看工具（view_pdf）或 MySQL 适配时可按需安装可选依赖：
+pip install "agent-core[pdf,mysql] @ git+https://github.com/caicai-6666/agent-core.git@main"
+# 需要启用应用大脑（BrainRuntime）双轨记忆或跨平台通道时：
+pip install "agent-core[brain] @ git+https://github.com/caicai-6666/agent-core.git@main"
+# 也可单独拆选：agent-core[brain-memory] 或 agent-core[brain-ops]
 ```
 
-本地源码也可使用 `pip install /path/to/agent-core`（含 PDF 渲染依赖时为 `pip install '/path/to/agent-core[pdf]'`）。访问私有仓库时需要先配置 GitHub 认证；安装地址中不要填写凭据。
+本地源码也可使用 `pip install /path/to/agent-core`（含 PDF 渲染或应用大脑依赖时为 `pip install '/path/to/agent-core[pdf]'` 或 `pip install '/path/to/agent-core[brain]'`）。访问私有仓库时需要先配置 GitHub 认证；安装地址中不要填写凭据。
 
 新接入可用 `AgentRuntime` 绑定模型与数据库，以 `create` 新建树、以 `restore` 恢复树或派生冻结分身。业务侧通过 `await agent.generate(...)` 提交任务，返回的句柄支持等待结果及订阅事件。[树实例接口和使用示例](description/capability/application/integration.md#树实例接口)
 
-- [接入指南](description/capability/application/integration.md)：两个模型（日常模型与 Embedding）、业务角色、工具与普通/流式调用。
+- [接入指南](description/capability/application/integration.md)：模型（日常模型与可选 Embedding）、业务角色、工具与普通/流式调用。
+- [应用大脑子包接入](description/capability/application/brain.md)：可选并行子包，提供单飞常驻协调、收件箱守卫、双通道 Skill、`hy-memory` 双轨记忆与跨平台通道。
 - [统一会话运行时](description/capability/application/integration.md#统一会话运行时)：持久会话、内存会话、冻结分身、优先级队列及可打断交互。
 - [数据库适配契约](description/architecture/data/storage.md)：原子提交、任务树、记忆检索与故障恢复。
 - [机制迁移清单](description/architecture/system/mechanisms.md)：现有机制如何保留以及业务边界。

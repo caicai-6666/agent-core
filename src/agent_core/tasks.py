@@ -398,7 +398,7 @@ class TaskRepository:
 
     async def acknowledge_heartbeat(self, task_id):
         """确认该次心跳已经处理完毕；失败或交付不明时由宿主核实后调用。"""
-        task, _ = await self.load(task_id)
+        task, _ = await self.load(task_id, include_workspace=False)
         if task.source != 'heartbeat' or task.status == 'generating':
             raise StorageConflict('只能确认已终止的心跳任务')
         while True:
