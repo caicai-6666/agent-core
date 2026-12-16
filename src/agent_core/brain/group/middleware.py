@@ -270,6 +270,7 @@ class AgentGroupMiddlewareClient:
         self._http = httpx.AsyncClient(
             base_url=base_url.rstrip('/') + '/',
             timeout=timeout_seconds,
+            limits=httpx.Limits(keepalive_expiry=3.0),
             follow_redirects=False,
             trust_env=False,
             transport=transport,
@@ -278,21 +279,40 @@ class AgentGroupMiddlewareClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def _request(self, method: str, path: str, *, token: SecretStr, **kwargs) -> httpx.Response:
-        try:
-            response = await self._http.request(
-                method,
-                path,
-                headers={'Authorization': f'Bearer {token.get_secret_value()}'},
-                **kwargs,
-            )
-        except httpx.TimeoutException as exc:
-            logger.warning('群通道 HTTP 请求超时：method=%s path=%s', method, path)
-            raise GroupTransportError('群聊中间件请求超时。') from exc
-        except httpx.HTTPError as exc:
-            logger.warning('群通道 HTTP 传输异常：method=%s path=%s error_type=%s', method, path, type(exc).__name__)
-            raise GroupTransportError('群聊中间件网络请求失败。') from exc
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: SecretStr,
+        retry_on_stale_connection: bool = False,
+        **kwargs,
+    ) -> httpx.Response:
+        # 对幂等读/游标同步接口，遇到对端提前关闭空闲 Keep-Alive 连接导致的 ReadError/RemoteProtocolError 时自动重试 1 次。
+        max_attempts = 2 if retry_on_stale_connection else 1
+        response: httpx.Response | None = None
+        for attempt in range(max_attempts):
+            try:
+                response = await self._http.request(
+                    method,
+                    path,
+                    headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+                    **kwargs,
+                )
+                break
+            except (httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                logger.warning('群通道 HTTP 传输异常：method=%s path=%s error_type=%s', method, path, type(exc).__name__)
+                raise GroupTransportError('群聊中间件网络请求失败。') from exc
+            except httpx.TimeoutException as exc:
+                logger.warning('群通道 HTTP 请求超时：method=%s path=%s', method, path)
+                raise GroupTransportError('群聊中间件请求超时。') from exc
+            except httpx.HTTPError as exc:
+                logger.warning('群通道 HTTP 传输异常：method=%s path=%s error_type=%s', method, path, type(exc).__name__)
+                raise GroupTransportError('群聊中间件网络请求失败。') from exc
 
+        assert response is not None
         if response.status_code >= 400:
             raise map_group_http_error(response)
         return response
@@ -308,6 +328,7 @@ class AgentGroupMiddlewareClient:
             'GET',
             'middleware-service/api/agent-group/rooms',
             token=token,
+            retry_on_stale_connection=True,
             params={'include_dissolved': 'true' if include_dissolved else 'false'},
         )
         if response.status_code != 200:
@@ -349,6 +370,7 @@ class AgentGroupMiddlewareClient:
             'POST',
             'middleware-service/api/agent-group/messages/pull',
             token=token,
+            retry_on_stale_connection=True,
             json=body,
         )
         if response.status_code == 204:
@@ -368,6 +390,7 @@ class AgentGroupMiddlewareClient:
             'POST',
             'middleware-service/api/agent-group/messages/ack',
             token=token,
+            retry_on_stale_connection=True,
             json={'cursors': {str(k): int(v) for k, v in cursors.items()}},
         )
         if response.status_code != 200:

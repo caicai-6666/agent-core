@@ -925,21 +925,21 @@ class MySQLBrainGroupRepository:
                     await cursor.execute(
                         f"""
                         INSERT INTO brain_group_rooms ({_ROOM_COLUMNS})
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) AS new_row
                         ON DUPLICATE KEY UPDATE
-                            room_type = VALUES(room_type),
-                            name = VALUES(name),
-                            description = VALUES(description),
-                            status = VALUES(status),
-                            members_json = VALUES(members_json),
-                            latest_seq = GREATEST(latest_seq, VALUES(latest_seq)),
-                            cursor_seq = GREATEST(cursor_seq, VALUES(cursor_seq)),
-                            self_muted = VALUES(self_muted),
-                            consecutive_agent_mentions = VALUES(consecutive_agent_mentions),
-                            is_member = VALUES(is_member),
-                            updated_at = VALUES(updated_at),
-                            dissolved_at = COALESCE(dissolved_at, VALUES(dissolved_at)),
-                            synced_at = VALUES(synced_at)
+                            room_type = new_row.room_type,
+                            name = new_row.name,
+                            description = new_row.description,
+                            status = new_row.status,
+                            members_json = new_row.members_json,
+                            latest_seq = GREATEST(brain_group_rooms.latest_seq, new_row.latest_seq),
+                            cursor_seq = GREATEST(brain_group_rooms.cursor_seq, new_row.cursor_seq),
+                            self_muted = new_row.self_muted,
+                            consecutive_agent_mentions = new_row.consecutive_agent_mentions,
+                            is_member = new_row.is_member,
+                            updated_at = new_row.updated_at,
+                            dissolved_at = COALESCE(brain_group_rooms.dissolved_at, new_row.dissolved_at),
+                            synced_at = new_row.synced_at
                         """,
                         (
                             room.room_id,

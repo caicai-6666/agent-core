@@ -253,6 +253,7 @@ class MiddlewareClient:
         self._http = httpx.AsyncClient(
             base_url=base_url.rstrip('/') + '/',
             timeout=timeout_seconds,
+            limits=httpx.Limits(keepalive_expiry=3.0),
             follow_redirects=False,
             trust_env=False,
             transport=transport,
