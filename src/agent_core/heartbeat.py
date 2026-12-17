@@ -1,12 +1,48 @@
 """仅可信心跳使用静默收尾；满足裁剪契约的自定义结束工具也可接入安全静默裁剪。"""
 from dataclasses import replace
 from inspect import isawaitable
+from textwrap import dedent
 
 from pydantic import Field
 from .core.tool import OutputArguments, RegisteredTool, ToolExecution, ToolExecutionResult
 from .core.tool.result import OrdinaryToolContent
 from .core.tool.hooks import FeedbackOnlyHook
 from .core.tool.feedback import with_feedback
+
+HEARTBEAT_IDLE_PRUNE_CONFIRMATION_CODE = 'heartbeat_idle_prune_confirmation'
+
+_IDLE_PRUNE_CONFIRMATION_TEXT = dedent("""
+    ### 心跳裁剪二次确认
+
+    检测到本次例行心跳未调用任何业务工具、未修改工作区，也未外发任何消息。你没有做什么动作，确定不裁剪本次空转记录吗？
+
+    - 若确认无需保留本次空转记录，请重新调用 `finish_task`，并显式设置 `send_to_user=false`、`prune_current_task=true`；
+    - 若确有必须保留的理由，请在 `content` 中说明具体原因后再次调用 `finish_task`（保持 `prune_current_task=false`）。
+""").strip()
+
+
+def _maybe_confirm_idle_heartbeat_prune(journal, args, *, deliver_output, workspace=None) -> ToolExecutionResult | None:
+    """对首次不带通知、不裁剪且严格空转的心跳调用触发一次可纠正二次确认。"""
+    if getattr(journal.task, 'source', None) != 'heartbeat' or getattr(journal, 'allow_prune', False) is not True:
+        return None
+    if getattr(journal, 'heartbeat_idle_confirm_prompted', False):
+        return None
+    if bool(getattr(args, 'prune_current_task', False)):
+        return None
+    deliver = deliver_output(args)
+    if type(deliver) is not bool:
+        raise ValueError('输出交付条件必须返回布尔值')
+    if getattr(args, 'send_to_user', True) is not False or deliver is not False:
+        return None
+    if journal.prune_rejection() is not None or not journal.workspace_unchanged(workspace):
+        return None
+    journal.heartbeat_idle_confirm_prompted = True
+    return ToolExecutionResult(
+        status='failed',
+        failure_mode='correctable',
+        content=OrdinaryToolContent(text=_IDLE_PRUNE_CONFIRMATION_TEXT),
+        tool_result={'code': HEARTBEAT_IDLE_PRUNE_CONFIRMATION_CODE},
+    )
 
 
 class ScheduledFinishArguments(OutputArguments):
@@ -35,16 +71,26 @@ def supports_heartbeat_pruning(entry: RegisteredTool) -> bool:
 
 
 def wrap_heartbeat_prune_guard(entry: RegisteredTool, journal) -> RegisteredTool:
-    """为满足裁剪契约的自定义 finish_task 包装心跳裁剪前置守卫与同事务裁剪标记。"""
+    """为满足裁剪契约的自定义 finish_task 包装心跳裁剪前置守卫、空转二次确认与同事务裁剪标记。"""
     if not supports_heartbeat_pruning(entry):
         raise ValueError('仅支持满足心跳裁剪契约的 finish_task 工具')
 
+    original_handler = entry.handler
     original_executor = entry.executor
-    prune_rejected = False
+    guard_rejected = False
+    pending_workspace = None
+
+    def guarded_handler(name, raw, workspace, args):
+        nonlocal pending_workspace
+        candidate = original_handler(name, raw, workspace, args)
+        pending_workspace = candidate
+        return candidate
 
     async def guarded_executor(args):
-        nonlocal prune_rejected
-        prune_rejected = False
+        nonlocal guard_rejected, pending_workspace
+        guard_rejected = False
+        workspace = pending_workspace
+        pending_workspace = None
         prune = bool(getattr(args, 'prune_current_task', False))
         if prune:
             reason = journal.prune_rejection()
@@ -54,7 +100,7 @@ def wrap_heartbeat_prune_guard(entry: RegisteredTool, journal) -> RegisteredTool
             if getattr(args, 'send_to_user', True) or deliver:
                 reason = '本次要求对外通知，必须保留交付记录。'
             if reason:
-                prune_rejected = True
+                guard_rejected = True
                 message = reason + ' 本次尚未结束或裁剪；请将 prune_current_task 改为 false，保留处理结果。'
                 return ToolExecutionResult(
                     status='failed',
@@ -62,6 +108,16 @@ def wrap_heartbeat_prune_guard(entry: RegisteredTool, journal) -> RegisteredTool
                     content=OrdinaryToolContent(text='### 心跳检查\n\n' + message),
                     tool_result={'message': message},
                 )
+        else:
+            confirm = _maybe_confirm_idle_heartbeat_prune(
+                journal,
+                args,
+                deliver_output=entry.deliver_output,
+                workspace=workspace,
+            )
+            if confirm is not None:
+                guard_rejected = True
+                return confirm
         if original_executor is None:
             tool_result = {'status': 'accepted', 'prune': True} if prune else {'status': 'accepted'}
             return ToolExecutionResult(status='succeeded', tool_result=tool_result)
@@ -79,19 +135,19 @@ def wrap_heartbeat_prune_guard(entry: RegisteredTool, journal) -> RegisteredTool
         return execution
 
     def wrap_hook(hook):
-        # 裁剪前置拒绝时跳过自定义业务钩子与渲染钩子，避免读取缺失业务键导致异常；正常路径原样执行。
+        # 裁剪前置拒绝或空转二次确认时跳过自定义业务钩子与渲染钩子，避免读取缺失业务键或覆写确认文案。
         if isinstance(hook, FeedbackOnlyHook):
             original_render = hook.render
 
             def guarded_render(arguments, execution, context):
-                if prune_rejected:
+                if guard_rejected:
                     return execution
                 return original_render(arguments, execution, context)
 
             return FeedbackOnlyHook(guarded_render)
 
         def guarded_hook(arguments, execution, context):
-            if prune_rejected:
+            if guard_rejected:
                 return execution
             return hook(arguments, execution, context)
 
@@ -100,6 +156,7 @@ def wrap_heartbeat_prune_guard(entry: RegisteredTool, journal) -> RegisteredTool
     wrapped_hooks = tuple(wrap_hook(hook) for hook in entry.hooks)
     return replace(
         entry,
+        handler=guarded_handler,
         executor=guarded_executor,
         hooks=wrapped_hooks,
         persist_result=True,
@@ -111,6 +168,14 @@ def scheduled_finish(journal):
 
     def execute(args):
         prune = heartbeat and args.prune_current_task
+        if heartbeat and not prune:
+            confirm = _maybe_confirm_idle_heartbeat_prune(
+                journal,
+                args,
+                deliver_output=lambda item: item.send_to_user,
+            )
+            if confirm is not None:
+                return confirm
         reason = journal.prune_rejection() if prune else None
         if prune and args.send_to_user:
             reason = '本次要求对外通知，必须保留交付记录。'
@@ -124,6 +189,8 @@ def scheduled_finish(journal):
             text = '状态：本轮任务已结束。'
         else:
             data = execution.result.tool_result
+            if data.get('code') == HEARTBEAT_IDLE_PRUNE_CONFIRMATION_CODE:
+                return with_feedback(execution, _IDLE_PRUNE_CONFIRMATION_TEXT)
             if 'message' in data:
                 text = data['message']
             else:

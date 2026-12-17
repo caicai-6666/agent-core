@@ -708,6 +708,7 @@ class PersistentJournal(MemoryJournal):
         self.control = None
         self.pruned = False
         self.allow_prune = False
+        self.heartbeat_idle_confirm_prompted = False
         self.reminders = None
         self.initial_workspace = deepcopy(task.workspace)
         self.created_workspace_key = None
@@ -718,6 +719,13 @@ class PersistentJournal(MemoryJournal):
         candidate.finished_at = datetime.now(timezone.utc)
         candidate.duration_ms = max(0, int((monotonic() - self._start_mono) * 1000))
 
+    def workspace_unchanged(self, workspace=None) -> bool:
+        """判断目标工作区相对本轮初始工作区（忽略 task_constraints.task）是否完全未修改。"""
+        target = self.workspace if workspace is None else workspace
+        current = target.model_dump(mode='json')
+        current['task_constraints']['task'] = self.initial_workspace['task_constraints']['task']
+        return current == self.initial_workspace
+
     def prune_rejection(self):
         if not getattr(self.repository.storage, 'supports_atomic_delete', False):
             return '当前存储适配器未支持同事务裁剪。'
@@ -725,16 +733,29 @@ class PersistentJournal(MemoryJournal):
             return '仅允许裁剪无附件的可信心跳。'
         if self.task.exchanges or self.task.outputs or len(self.task.checkpoint_ids) != 1:
             return '本次已有其他交互或已提交动作。'
-        if (len(self.generations) != 1 or self.generations[0].status != 'complete'
-                or self.generations[0].payload.purpose != 'main' or len(self.task.generation_ids) != 1):
-            return '本轮含多次生成、失败或内部整理，需保留记录。'
+        # 防漏记守卫：即便非 finish_task 工具只触发了未落库的参数纠错，也不得视为纯空转。
+        if any(item.get('tool') not in (None, 'finish_task') for item in self.audit):
+            return '本次已有其他工具调用或纠错记录，需保留记录。'
+        if len(self.generations) < 1 or len(self.generations) != len(self.task.generation_ids):
+            return '本轮含异常生成记录，需保留记录。'
+        for generation in self.generations:
+            if generation.status != 'complete' or generation.payload.purpose != 'main':
+                return '本轮含失败或内部整理生成，需保留记录。'
+            if generation.payload.finish_reason not in (None, 'stop', 'tool_calls'):
+                return '本轮含未完整结束的生成，需保留记录。'
+            assistant_message = generation.payload.assistant_message or {}
+            if assistant_message.get('refusal'):
+                return '本轮含拒绝标记的生成，需保留记录。'
+            tool_calls = assistant_message.get('tool_calls')
+            if (not isinstance(tool_calls, list) or len(tool_calls) != 1
+                    or not isinstance(tool_calls[0], dict)
+                    or (tool_calls[0].get('function') or {}).get('name') != 'finish_task'):
+                return '本轮含非 finish_task 生成，需保留记录。'
         return None
 
     async def _prune(self, workspace, exchanges):
         calls = [call for message in exchanges for call in message.get('tool_calls', [])]
-        current = workspace.model_dump(mode='json')
-        current['task_constraints']['task'] = self.initial_workspace['task_constraints']['task']
-        if (self.prune_rejection() or current != self.initial_workspace or len(exchanges) != 2 or len(calls) != 1
+        if (self.prune_rejection() or not self.workspace_unchanged(workspace) or len(exchanges) != 2 or len(calls) != 1
                 or calls[0]['function']['name'] != 'finish_task'):
             raise StorageConflict('终态校验未通过，保留心跳记录')
         args = json.loads(calls[0]['function']['arguments'])
@@ -764,7 +785,7 @@ class PersistentJournal(MemoryJournal):
             snapshots.append(Write('active_lease', lease_rec.version, _empty_lease(datetime.now(timezone.utc))))
         await repo.storage.atomic(repo.scope, [
             Write('tree', tree.version, state), ack, *snapshots, Write('task:' + self.task.id, self.version, None),
-            Write('generation:' + self.task.generation_ids[0], 1, None),
+            *[Write('generation:' + gid, 1, None) for gid in self.task.generation_ids],
             Write('pruned:' + self.task.id, None, {'source': 'heartbeat', 'status': 'complete'})])
         self.pruned = True
         self.status = 'complete'

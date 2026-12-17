@@ -359,7 +359,10 @@ class AgentCore:
                     hint = repeated_failure(response.tool_calls[0].name, getattr(error, 'reason_code', None) or reason)
                     if hint:
                         temporary.append(hint)
-                journal.audit.append({'event':'rejected','error_type':type(error).__name__,'fields':location})
+                rejected_audit = {'event': 'rejected', 'error_type': type(error).__name__, 'fields': location}
+                if len(response.tool_calls) == 1:
+                    rejected_audit['tool'] = response.tool_calls[0].name
+                journal.audit.append(rejected_audit)
                 if errors>=self.options.max_consecutive_errors:
                     raise AgentCoreError('连续工具校验失败达到上限')
                 continue

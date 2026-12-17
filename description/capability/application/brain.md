@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ### 内核心跳对账配合
 
-`SchedulerSettings.reconcile_failed_heartbeat` 默认为 `False`（兼容普通树），`BrainRuntimeConfig.reconcile_failed_heartbeat` 默认为 `True`：当上一次心跳节点已失败结束但工作区未被裁剪时，下一次空闲 `tick()` 会自动补充承认时间戳，避免异常后连续心跳死循环。
+`SchedulerSettings.reconcile_failed_heartbeat` 默认为 `False`（兼容普通树），`BrainRuntimeConfig.reconcile_failed_heartbeat` 默认为 `True`：当上一次心跳节点已失败结束但工作区未被裁剪时，下一次空闲 `tick()` 会自动补充承认时间戳，避免异常后连续心跳死循环。`BrainFinishTaskTool` 满足 `supports_heartbeat_pruning` 契约并自动复用内核的心跳裁剪守卫、空转二次确认与多轮安全裁剪，且不会影响 `BrainInboxGuard` 在 `finish_task` 前对未读私聊/唤醒群消息的优先门禁拦截。
 
 ---
 
