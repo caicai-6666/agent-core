@@ -19,7 +19,7 @@
 | Extra | 包含依赖 | 适用能力 |
 | --- | --- | --- |
 | 默认核心 | 无额外重依赖 | `BrainRuntime`、收件箱软中断守卫、`Prompt` 插槽与上下文渲染 |
-| `agent-core[brain-memory]` | `hy-memory>=2.0.17,<3` | 双轨认知/工作记忆（`BrainMemoryService` + 8 个记忆工具） |
+| `agent-core[brain-memory]` | `hy-memory>=2.0.17,<3` | 双轨认知/工作记忆（底层同 `agent-core[hy-memory]`，包含 `BrainMemoryService` + 8 个记忆工具） |
 | `agent-core[brain-ops]` | `pymupdf>=1.25,<2`、`Pillow>=10`、`markdown>=3.7,<4`、`weasyprint>=63,<69`、`PyYAML>=6,<7` | 跨平台通道、`brain_schema_sql`、提案草稿箱、Markdown→PDF 与 `view_pdf` |
 | `agent-core[brain]` | `agent-core[brain-memory,brain-ops]` | 完整启用应用大脑全部模块 |
 
@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 | --- | --- | --- | --- |
 | `agent_core.brain` | `BrainRuntime`、`BrainAgentConfig`、`BrainRuntimeConfig`、`BrainPromptSpec`、`BrainPromptComposer`、`BrainInboxGuard`、`BrainFinishTaskTool` | `read_new_ops_messages`、重写 `finish_task`（含 `prune_current_task`） | 单飞协调循环、收件箱软中断红点提示、心跳对账与优雅停机 |
 | `agent_core.brain.skills` | `BrainSkillsConfig`、`BrainSkillStore`、`HardSkillToolRegistry`、`build_subagent_soft_skill_tools` | `list_skills`、`read_skill_file`、`write_soft_skill_file`、`delete_soft_skill`、`get_skill_tool_schema`、`invoke_skill_tool` | 硬技能只读与软技能可写物理隔离、原子写文件与子 Agent 只读软技能分发 |
-| `agent_core.brain.memory` | `BrainMemoryConfig`、`HyMemoryEngine`、`BrainMemoryService` | `read_memory_overview`、`recall_memory`、`list_memories`、`save_memory`、`update_memory`、`delete_memory`、`list_work_history`、`archive_working_memory` | 惰性桥接 `hy-memory`，统一处理工作轨迹归档与后台间隔 `evolve` |
+| `agent_core.brain.memory` | `BrainMemoryConfig`、`HyMemoryEngine`、`BrainMemoryService` | `read_memory_overview`、`recall_memory`、`list_memories`、`save_memory`、`update_memory`、`delete_memory`、`list_work_history`、`archive_working_memory` | 基于 [通用 hy-memory](hy-memory.md) 的主 Agent 特化层（兼容 `service_state.json` 与 `BRAIN_MEMORY_PROFILE` 分类） |
 | `agent_core.brain.channel` | `BrainChannelConfig`、`MiddlewareClientConfig`、`brain_schema_sql`、`SQLiteBrainChannelRepository`、`MySQLBrainChannelRepository`、`MiddlewareClient`、`MiddlewareSessionService`、`BrainChannelFileStore`、`BrainOpsChannelService`、`PersistentOpsInbox` | `send_ops_message`、`list_proposal_drafts`、`read_proposal_draft`、`save_proposal_draft`、`delete_proposal_draft`、`send_ops_proposal`、`read_ops_message_detail`、`list_recent_ops_messages`、`view_pdf` | 1:1 通道消息拉取/确认/发布、独立 2 表持久化、纯 PDF 附件、提案草稿防重发与逐页 PDF 查看 |
 | `agent_core.brain.group` | `BrainGroupChannelConfig`、`brain_group_schema_sql`、`SQLiteBrainGroupRepository`、`MySQLBrainGroupRepository`、`AgentGroupMiddlewareClient`、`BrainGroupChannelService`、`PersistentGroupInbox` | `list_my_groups`、`read_new_group_messages`、`send_group_message`、`list_group_history` | 跨平台多群协作、`should_wake` 分级唤醒、心跳首轮旁听提示与同群发前未读门禁（`Pre-Send Guard`） |
 

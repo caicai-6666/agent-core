@@ -10,6 +10,45 @@ from .core.model import HistoryTurn
 from .core.native_messages import messages_from_exchanges
 
 
+BUILTIN_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({'search_memory', 'view_memory_query'})
+HY_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({
+    'read_memory_overview',
+    'recall_memory',
+    'list_memories',
+    'save_memory',
+    'update_memory',
+    'delete_memory',
+    'list_work_history',
+    'archive_working_memory',
+})
+
+
+def extract_tool_names(tools) -> tuple[str, ...]:
+    """从工具装配项（名称字符串、RegisteredTool 或 BaseTool）提取工具名称序列。"""
+    names: list[str] = []
+    for item in tools:
+        if isinstance(item, str):
+            names.append(item)
+        else:
+            name = getattr(item, 'name', None)
+            if isinstance(name, str) and name:
+                names.append(name)
+    return tuple(names)
+
+
+def validate_memory_tool_exclusivity(*, use_builtin_memory: bool, auto_index_memory: bool, tool_names) -> None:
+    """校验内置任务树记忆工具集与通用 `hy-memory` 工具集互斥，禁止在同一实例上混用。"""
+    names = set(tool_names)
+    matched_hy = sorted(names & HY_MEMORY_TOOL_NAMES)
+    if not matched_hy:
+        return
+    if use_builtin_memory or auto_index_memory or (names & BUILTIN_MEMORY_TOOL_NAMES):
+        raise ValueError(
+            f"内置任务树记忆工具与 hy-memory 长期记忆工具互斥，不能同时启用（冲突工具：{', '.join(matched_hy)}）；"
+            "如需使用 hy-memory，请设置 memory_tools=False、不启用 search_memory/view_memory_query 且不传 auto_index_memory=True。"
+        )
+
+
 def public_fields(task):
     # 与当前项目一致：三路公开来源；模型思考与私有审计绝不进入记忆索引。
     return {'user_input': task.question if task.source == 'user' else '',

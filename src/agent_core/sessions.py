@@ -17,6 +17,7 @@ from .core import AgentInput
 from .core.model import ContextInjection
 from .core.prompt import PromptOptions
 from .core.tool.hooks import normalize_tool_hooks
+from .memory import BUILTIN_MEMORY_TOOL_NAMES, extract_tool_names, validate_memory_tool_exclusivity
 from .model.question_tree import new_tree_id
 from .scheduler import Dispatch, Reminders, SchedulerSettings, utc_now
 from .storage import StorageConflict, Write
@@ -998,8 +999,13 @@ class SessionRuntime:
             raise ValueError('auto_index_memory 必须为布尔值或 None')
         effective_auto_index_memory = self.agent.auto_index_memory if auto_index_memory is None else auto_index_memory
         selected = {tool for tool in tools if isinstance(tool, str)}
-        use_memory = bool(selected & {'search_memory', 'view_memory_query'}) if role is not None else self.agent.memory_tools
+        use_memory = bool(selected & BUILTIN_MEMORY_TOOL_NAMES) if role is not None else self.agent.memory_tools
         should_index = use_memory if effective_auto_index_memory is None else effective_auto_index_memory
+        validate_memory_tool_exclusivity(
+            use_builtin_memory=use_memory,
+            auto_index_memory=should_index,
+            tool_names=extract_tool_names(tools),
+        )
         if (use_memory or should_index) and self.agent.models.embedding is None:
             raise ValueError('启用内置记忆工具或自动向量索引时必须提供 Models.embedding')
         effective_prompt_options = self.agent.prompt_options if prompt_options is None else prompt_options

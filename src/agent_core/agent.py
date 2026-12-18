@@ -24,7 +24,7 @@ from .core.tool.cache import SessionCacheScopes
 from .file_notes import FileNoteStore, create_file_note_cache_pool
 from .model.question_tree import new_tree_id
 from .tasks import DisplayRecorder, PersistentJournal, TaskRepository, _completed_display_data, validate_lease_seconds
-from .memory import Memory
+from .memory import BUILTIN_MEMORY_TOOL_NAMES, Memory, extract_tool_names, validate_memory_tool_exclusivity
 from .providers import Models, RuntimeSettings
 from .storage import StorageConflict
 from .output_stream import InteractionOutputStream
@@ -93,6 +93,11 @@ class Agent:
         if type(memory_tools) is not bool:
             raise ValueError('memory_tools 必须为布尔值')
         self.auto_index_memory = _validate_auto_index_memory(auto_index_memory)
+        validate_memory_tool_exclusivity(
+            use_builtin_memory=memory_tools,
+            auto_index_memory=self.auto_index_memory is True,
+            tool_names=extract_tool_names(tools),
+        )
         if (memory_tools or self.auto_index_memory is True) and models.embedding is None:
             raise ValueError('启用内置记忆工具或 auto_index_memory=True 时必须提供 Models.embedding')
         if type(file_note_tools) is not bool:
@@ -177,7 +182,7 @@ class Agent:
         managed = _role is not None
         custom = [tool for tool in _session_tools if not isinstance(tool, str)]
         selected = {tool for tool in _session_tools if isinstance(tool, str)}
-        use_memory = bool(selected & {'search_memory', 'view_memory_query'}) if managed else self.memory_tools
+        use_memory = bool(selected & BUILTIN_MEMORY_TOOL_NAMES) if managed else self.memory_tools
         effective_auto_index = (
             self.auto_index_memory
             if _auto_index_memory is _UNSET
@@ -341,6 +346,11 @@ class Agent:
                 entries.extend(attach_hooks(tool) for tool in custom)
             if self.tool_factory and not managed:
                 entries += [attach_hooks(tool) for tool in self.tool_factory(ToolContext(repository, journal, memory))]
+            validate_memory_tool_exclusivity(
+                use_builtin_memory=use_memory,
+                auto_index_memory=should_index_memory,
+                tool_names=[entry.name for entry in entries],
+            )
             effective_guidance = self.guidance_factory if _guidance_factory is _UNSET else _guidance_factory
             if effective_guidance is not None and not callable(effective_guidance):
                 raise TypeError('guidance_factory 必须可调用或为 None')
