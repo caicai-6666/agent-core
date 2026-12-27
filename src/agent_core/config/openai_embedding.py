@@ -27,7 +27,7 @@ def _require_non_blank_str(value: str, *, field_name: str) -> str:
 class OpenAIEmbeddingProfile(BaseModel):
     """显式声明某 OpenAI-Compatible 网关或供应商 `/v1/embeddings` 支持的字段与错误码映射。"""
 
-    model_config = ConfigDict(frozen=True, extra='forbid')
+    model_config = ConfigDict(frozen=True, extra='forbid', hide_input_in_errors=True)
 
     name: str = Field(min_length=1, max_length=64)
     embeddings_path: str = Field(default='/v1/embeddings', min_length=1)
@@ -87,7 +87,7 @@ SILICONFLOW_EMBEDDING_PROFILE = OpenAIEmbeddingProfile(
 class OpenAIEmbeddingSettings(BaseModel):
     """通用 OpenAI-Compatible 向量模型配置；与 OpenAIChatSettings 平行且严格校验向量空间参数。"""
 
-    model_config = ConfigDict(frozen=True, extra='forbid')
+    model_config = ConfigDict(frozen=True, extra='forbid', hide_input_in_errors=True)
 
     provider: Literal['openai_compatible'] = 'openai_compatible'
     base_url: HttpUrl

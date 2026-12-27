@@ -223,8 +223,8 @@ runtime = AgentRuntime(
 | `SILICONFLOW_EMBEDDING_PROFILE` | `/v1/embeddings` | 发送 `"float"` | 不支持 | 省略 | `32` |
 
 - **输入格式与防误拼**：`input_format` 支持 `"plain"`（默认，按 `query_prefix` / `document_prefix` 拼接）、`"qwen_instruct"`（查询渲染为 `Instruct: <query_instruction>\nQuery: <text>`，文档仅允许可选 `document_prefix`；要求 `query_prefix=""`）与 `"vllm_chatml"`（复用既有 ChatML 检索指令；要求两项前缀均为空）。更换模型、维度、输入格式或归一化策略时必须同步更换 `space_id`。
-- **白名单请求、自动分批与强校验**：严格按 `profile` 控制是否携带 `encoding_format="float"`、`dimensions`、`user`；自动按 `batch_size`（默认取 `profile.max_batch_size`）分批请求并按 `data[*].index` 排序还原。返回结果强校验数量、连续整数索引、维度、有限浮点数与非零向量，以及可选 `usage` 计数。
-- **并发池隔离、重试与零泄露错误分类**：独立使用 `'embedding'` 并发信号量，不与推理侧 `'mllm'` 抢占配额；重试退避（优先解析 `429`/`503` 的数值型 `Retry-After` 秒数，上限 5s）在信号量外执行。错误优先按 `profile.retryable_error_codes` / `profile.request_error_codes` 归类为 `EmbeddingUnavailableError`（可重试）、`EmbeddingProviderNotReadyError`（`404`，不重试）或 `EmbeddingRequestError`（非可重试 `4xx`/重定向/协议校验失败），禁止跟随 HTTP 重定向与环境代理（`trust_env=False`），异常消息不含输入正文、地址或密钥。
+- **白名单请求、自动分批与强校验**：严格按 `profile` 控制是否携带 `encoding_format="float"`、`dimensions`、`user`；自动按 `batch_size`（默认取 `profile.max_batch_size`）分批请求并按 `data[*].index` 排序还原。返回结果强校验数量、连续整数索引、维度、有限浮点数与非零向量（含超大整数转浮点溢出保护）；通用接口可省略 `usage`，一旦响应包含 `usage` 字段，则要求严格提供两个非负整数 `prompt_tokens` 与 `total_tokens`。
+- **并发池隔离、重试与零泄露错误分类**：独立使用 `'embedding'` 并发信号量，不与推理侧 `'mllm'` 抢占配额；重试退避（优先解析 `429`/`503` 的数值型 `Retry-After` 秒数，上限 5s）在信号量外执行。配置校验失败隐藏原始输入（`hide_input_in_errors=True`）；`301/302/303/307/308` 重定向、`404`（`EmbeddingProviderNotReadyError`）与 `401/403` 硬边界优先于服务端可重试错误码且绝不重试，其余错误按 `profile.retryable_error_codes` / `profile.request_error_codes` 及状态码归类为 `EmbeddingUnavailableError`（可重试）或 `EmbeddingRequestError`（不可重试）。禁止跟随 HTTP 重定向与环境代理（`trust_env=False`），异常消息不含输入正文、地址或密钥，警告日志仅记录白名单安全错误码或固定占位（`unknown` / `none`）。
 
 ---
 

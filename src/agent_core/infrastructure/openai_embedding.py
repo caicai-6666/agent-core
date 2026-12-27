@@ -60,21 +60,34 @@ def _extract_error_code(raw_body: str | dict[str, Any]) -> str:
     return ''
 
 
+def _sanitize_log_error_code(profile: OpenAIEmbeddingProfile, error_code: str) -> str:
+    """日志仅记录 Profile 白名单内已知安全错误码，防止未知服务端回显泄露敏感信息。"""
+    if not error_code:
+        return 'none'
+    if error_code in profile.retryable_error_codes or error_code in profile.request_error_codes:
+        return error_code
+    return 'unknown'
+
+
 def _classify_embedding_error(
     *,
     profile: OpenAIEmbeddingProfile,
     status_code: int,
     error_code: str,
 ) -> tuple[EmbeddingError, bool]:
-    """优先按 Profile 错误码归类，其次按 HTTP 状态码兜底，返回 (异常, 是否可重试)。"""
+    """先锁定重定向/404/401/403 硬边界，再按 Profile 错误码与可重试状态码归类，返回 (异常, 是否可重试)。"""
+    if status_code in _REDIRECT_STATUS_CODES:
+        return EmbeddingRequestError('向量模型接口不允许 HTTP 重定向'), False
+    if status_code == 404:
+        return EmbeddingProviderNotReadyError('向量模型服务或模型尚未准备好'), False
+    if status_code in (401, 403):
+        if error_code and error_code in profile.request_error_codes:
+            return EmbeddingRequestError(f'向量模型接口拒绝了请求：{error_code}'), False
+        return EmbeddingRequestError('向量模型接口鉴权或权限校验失败'), False
     if error_code and error_code in profile.retryable_error_codes:
         return EmbeddingUnavailableError(f'向量模型服务暂不可用：{error_code}'), True
     if error_code and error_code in profile.request_error_codes:
         return EmbeddingRequestError(f'向量模型接口拒绝了请求：{error_code}'), False
-    if status_code == 404:
-        return EmbeddingProviderNotReadyError('向量模型服务或模型尚未准备好'), False
-    if status_code in _REDIRECT_STATUS_CODES:
-        return EmbeddingRequestError('向量模型接口不允许 HTTP 重定向'), False
     if status_code in _RETRYABLE_STATUS_CODES:
         return EmbeddingUnavailableError('向量模型服务暂不可用'), True
     return EmbeddingRequestError('向量模型接口拒绝了请求'), False
@@ -110,12 +123,13 @@ def _parse_embedding_response(
     if [item['index'] for item in ordered] != list(range(expected_count)):
         raise EmbeddingRequestError('向量模型返回 index 不连续或存在重复')
 
-    usage = raw.get('usage')
-    if usage is not None:
+    # 通用接口可省略 usage；一旦响应包含 usage 字段，则必须严格提供两个非负整数计数。
+    if 'usage' in raw:
+        usage = raw['usage']
         if not isinstance(usage, dict):
             raise EmbeddingRequestError('向量模型 usage 字段类型不合法')
         for field in ('prompt_tokens', 'total_tokens'):
-            if field in usage and usage[field] is not None and (type(usage[field]) is not int or usage[field] < 0):
+            if field not in usage or type(usage[field]) is not int or usage[field] < 0:
                 raise EmbeddingRequestError('向量模型 usage 计数不合法')
 
     vectors: list[list[float]] = []
@@ -125,9 +139,12 @@ def _parse_embedding_response(
             raise EmbeddingRequestError('向量模型返回项缺少 embedding 数组')
         try:
             validate_vector(vector, expected_dimensions)
-        except ValueError:
+            converted = [float(value) for value in vector]
+            if not all(math.isfinite(value) for value in converted):
+                raise ValueError('embedding overflow to non-finite float')
+        except (ValueError, OverflowError):
             raise EmbeddingRequestError('向量模型返回的维度、数值或非零约束不合法') from None
-        vectors.append([float(value) for value in vector])
+        vectors.append(converted)
     return vectors
 
 
@@ -271,12 +288,13 @@ class OpenAIEmbeddingClient:
                         error_code=error_code,
                     )
                     should_retry = retryable and attempt < max_retries
+                    safe_code = _sanitize_log_error_code(self.settings.profile, error_code)
                     logger.warning(
                         '向量模型请求失败：attempt=%s/%s status=%s code=%s retry=%s',
                         attempt,
                         max_retries,
                         response.status_code,
-                        error_code,
+                        safe_code,
                         should_retry,
                     )
                     if not should_retry:
