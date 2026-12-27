@@ -9,6 +9,7 @@ from .core.prompt import PromptOptions
 from .core.tool import BaseTool, RegisteredTool, ToolRegistry, build_builtin_registrations
 from .core.tool.hooks import normalize_tool_hooks
 from .core.model import ContextInjection
+from .inbox import InboxPolicy
 from .model.question_tree import new_tree_id
 from .scheduler import SchedulerSettings, utc_now
 from .sessions import DEFAULT_MERGE_SEPARATOR, QueueStatus, ResumeResult, SessionExpired, _UNSET
@@ -74,6 +75,7 @@ class TreeAgent:
                 prompt_options=session.prompt_options,
                 dynamic_context_provider=session.dynamic_context_provider,
                 auto_index_memory=session.auto_index_memory,
+                inbox_policy=session.inbox_policy,
             )
             self._session = session
         return session
@@ -196,7 +198,7 @@ class AgentRuntime:
     async def _restore_session(self, engine, tree_id, role, tools, mode, heartbeat=None, *,
                                guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                                dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                               auto_index_memory: bool | None = None):
+                               auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         repo, tree = await self._metadata(engine,tree_id)
         if mode is None:
             policy = await repo.storage.read(repo.scope,'runtime_session')
@@ -204,13 +206,14 @@ class AgentRuntime:
         return await engine.sessions._open(self._owner,tree_id,'persistent',mode,ContextInjection(),
             tools=tools,role=role,retention=tree.get('workspace_retention','per_node'),heartbeat=heartbeat,
             guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
-            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory)
+            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory,
+            inbox_policy=inbox_policy)
 
     async def create(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode='queue',
                      workspace_retention='per_node', heartbeat: SchedulerSettings | None = None,
                      guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                      dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                     auto_index_memory: bool | None = None):
+                     auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
@@ -218,6 +221,8 @@ class AgentRuntime:
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
         if dynamic_context_provider is not None and not callable(dynamic_context_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        if inbox_policy is not None and not isinstance(inbox_policy, InboxPolicy):
+            raise TypeError('inbox_policy 必须为 InboxPolicy 实例或 None')
         auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
@@ -229,14 +234,15 @@ class AgentRuntime:
         session = await engine.sessions._open(owner,tree_id,'persistent' if persist_new_nodes else 'memory',
             execution_mode,ContextInjection(),tools=tools,role=role,retention=workspace_retention,create=True,
             heartbeat=heartbeat,guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
-            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory)
+            dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory,
+            inbox_policy=inbox_policy)
         return TreeAgent(self,session,tree_id)
 
     async def restore(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode=None,
                       start_node_id=None, heartbeat: SchedulerSettings | None = None,
                       guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                       dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                      auto_index_memory: bool | None = None):
+                      auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
         _validate_instance_tool_hooks(tools, tool_hooks)
@@ -244,6 +250,8 @@ class AgentRuntime:
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
         if dynamic_context_provider is not None and not callable(dynamic_context_provider):
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
+        if inbox_policy is not None and not isinstance(inbox_policy, InboxPolicy):
+            raise TypeError('inbox_policy 必须为 InboxPolicy 实例或 None')
         auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         if not isinstance(role,str) or not role.strip() or type(persist_new_nodes) is not bool:
             raise ValueError('需要明确角色和布尔持久化选项')
@@ -254,7 +262,8 @@ class AgentRuntime:
                                                   guidance_factory=guidance_factory,tool_hooks=tool_hooks,
                                                   prompt_options=prompt_options,
                                                   dynamic_context_provider=dynamic_context_provider,
-                                                  auto_index_memory=auto_index_memory)
+                                                  auto_index_memory=auto_index_memory,
+                                                  inbox_policy=inbox_policy)
         else:
             if heartbeat is not None:
                 raise ValueError('分身使用本体的心跳策略')
@@ -266,7 +275,7 @@ class AgentRuntime:
             session = await engine.sessions._open(self._owner,new_tree_id(),'fork','queue' if execution_mode is None else execution_mode,
                 context,reminders=repo,tools=tools,role=role,guidance_factory=guidance_factory,tool_hooks=tool_hooks,
                 prompt_options=prompt_options,dynamic_context_provider=dynamic_context_provider,
-                auto_index_memory=auto_index_memory)
+                auto_index_memory=auto_index_memory,inbox_policy=inbox_policy)
         return TreeAgent(self,session,tree_id)
 
     async def tree(self, tree_id: str, *, database=None, include_display: bool = True):

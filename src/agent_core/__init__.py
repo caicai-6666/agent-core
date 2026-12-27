@@ -14,6 +14,7 @@ from .providers import VLLMClient, VLLMSettings, GenerationSettings, VLLMEmbeddi
 from .tools import build_progress_tool
 from .scheduler import SchedulerSettings
 from .heartbeat import HeartbeatFinishArguments, ScheduledFinishArguments, supports_heartbeat_pruning
+from .inbox import InboxPolicy
 
 from .sessions import (
     QueueStatus,

@@ -1,6 +1,7 @@
 """有界工具循环；模型候选、权威提交、用户展示及私有审计分别处理。"""
 import asyncio
 from copy import copy,deepcopy
+import inspect
 import re
 from types import SimpleNamespace
 from pydantic import ValidationError
@@ -26,8 +27,8 @@ from .tool.cache import CacheScope
 from .tool.runtime_context import ToolRuntimeContext, bind_tool_runtime
 from .context_rendering.page import render_tool_receipt
 from .page_display import PageDisplayWindow
-from .guidance import RequestGuidance
-from collections.abc import Callable
+from .guidance import INBOX_PRE_REPLY_INTERRUPT_CODE, RequestGuidance
+from collections.abc import Awaitable, Callable
 from .output import OutputObserver
 
 _DEFAULT_PROMPT=object()
@@ -165,9 +166,11 @@ class AgentCore:
             max_errors=self.options.max_consecutive_errors,token_budget=token_budget,
             protected=protected,reserved_path=reserved_path,tool_call_template=self.tool_call_template)
 
-    async def run(self,request: AgentInput,*,journal=None,publish=None,publish_progress=None,output_observer: OutputObserver | None = None,_session_cache: CacheScope | None = None,dynamic_context: str | None = None) -> AgentResult:
+    async def run(self,request: AgentInput,*,journal=None,publish=None,publish_progress=None,output_observer: OutputObserver | None = None,_session_cache: CacheScope | None = None,dynamic_context: str | None = None,_should_suppress_preview: Callable[[], bool | Awaitable[bool]] | None = None) -> AgentResult:
         if dynamic_context is not None and not isinstance(dynamic_context,str):
             raise TypeError('dynamic_context 必须为字符串或 None')
+        if _should_suppress_preview is not None and not callable(_should_suppress_preview):
+            raise TypeError('_should_suppress_preview 必须可调用或为 None')
         if output_observer is not None and any(t.deliver_output is not None for t in self.registry.entries.values()):
             raise ValueError('条件交付工具不支持流式预览，须在完整参数验收后决定发送')
         from .tool.hooks import FeedbackOnlyHook
@@ -185,7 +188,7 @@ class AgentCore:
         client=self.client or MLLMClient(self.settings)
         try:
             # 多轮探索/助理任务不设累计时限；单次依赖请求与取消清理仍各自有界。
-            return await self._run(request,journal,client,publish,publish_progress,output_observer,_session_cache=_session_cache,dynamic_context=dynamic_context)
+            return await self._run(request,journal,client,publish,publish_progress,output_observer,_session_cache=_session_cache,dynamic_context=dynamic_context,_should_suppress_preview=_should_suppress_preview)
         except BaseException as error:
             try:
                 async with asyncio.timeout(self.options.cleanup_timeout_seconds):
@@ -202,7 +205,7 @@ class AgentCore:
             if owned:
                 await client.close()
 
-    async def _run(self,request,journal,client,publish,publish_progress,output_observer,*,_session_cache=None,dynamic_context: str | None = None):
+    async def _run(self,request,journal,client,publish,publish_progress,output_observer,*,_session_cache=None,dynamic_context: str | None = None,_should_suppress_preview=None):
         self.registry.require_mode_tools()
         self.registry.require_supported_content(('ordinary','foldable'))
         pages=PageDisplayWindow(self.registry.resolve_page,max_rounds=self.options.page_display_rounds)
@@ -212,7 +215,8 @@ class AgentCore:
         session_cache=CacheScope('session') if owns_session_cache else _session_cache
         try:
             return await self._run_loop(request,journal,client,publish,pages,publish_progress,output_observer,
-                                        task_cache=task_cache,session_cache=session_cache,dynamic_context=dynamic_context)
+                                        task_cache=task_cache,session_cache=session_cache,dynamic_context=dynamic_context,
+                                        _should_suppress_preview=_should_suppress_preview)
         finally:
             try:
                 if task_cache is not None:
@@ -230,7 +234,7 @@ class AgentCore:
                         except Exception as error:
                             journal.audit.append({'event':'preview_cleanup_failed','error_type':type(error).__name__})
 
-    async def _run_loop(self,request,journal,client,publish,pages,publish_progress,output_observer,*,task_cache=None,session_cache=None,dynamic_context: str | None = None):
+    async def _run_loop(self,request,journal,client,publish,pages,publish_progress,output_observer,*,task_cache=None,session_cache=None,dynamic_context: str | None = None,_should_suppress_preview=None):
         # 模式状态每次运行独立创建；Core 默认不附加沟通策略。
         request_guidance=self.guidance_factory(self.options) if self.guidance_factory is not None else None
         generation=self.generation(request.thinking_effort)
@@ -307,13 +311,28 @@ class AgentCore:
                 accepted=accepted,temporary=temporary,dynamic_context=dynamic_context))
             if request_guidance is not None:
                 guidance=request_guidance.before_request(round_number)
-                if guidance is not None:messages.append(guidance)
+                if inspect.isawaitable(guidance):
+                    guidance=await guidance
+                if isinstance(guidance,(list,tuple)):
+                    messages.extend(guidance)
+                elif guidance is not None:
+                    messages.append(guidance)
             count=validate_count(await self.counter(messages,tools,generation))
             if count+generation.max_completion_tokens+self.options.management_reserve_tokens>self.settings.context_window_tokens:
                 raise AgentCoreError('当前上下文与预留容量超过上限')
-            if output_observer is not None:await output_observer.begin()
+            on_tool_delta=None
+            if output_observer is not None:
+                await output_observer.begin()
+                suppress_preview=False
+                if _should_suppress_preview is not None:
+                    raw_suppress=_should_suppress_preview()
+                    if inspect.isawaitable(raw_suppress):
+                        raw_suppress=await raw_suppress
+                    suppress_preview=bool(raw_suppress)
+                if not suppress_preview:
+                    on_tool_delta=output_observer.on_delta
             response=await self._invoke(client,journal,messages,tools,generation,'main',
-                on_tool_delta=output_observer.on_delta if output_observer is not None else None)
+                on_tool_delta=on_tool_delta)
             if getattr(journal, 'control', None):
                 journal.control.checkpoint()
             pages.consume(shown,finish_reason=response.finish_reason)
@@ -484,6 +503,11 @@ class AgentCore:
                 if control:
                     control.finishing = False
                 if output_observer is not None:await output_observer.interrupt()
+                if result.tool_result.get('code') == INBOX_PRE_REPLY_INTERRUPT_CODE:
+                    # 信箱发前拦截使用独立打断上限，不计入连续校验失败，也不触发重复失败提醒。
+                    temporary.extend([*pair,*[dict(item.message) for item in result.system_guidence]])
+                    journal.audit.append({'event':'inbox_pre_reply_interrupt','tool':call.name,'code':INBOX_PRE_REPLY_INTERRUPT_CODE})
+                    continue
                 cause = result.tool_result.get('code') or result.tool_result.get('reason')
                 hint = repeated_failure(call.name, cause if isinstance(cause, str) else receipt['content'])
                 if result.failure_mode == 'failed':

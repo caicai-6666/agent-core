@@ -30,6 +30,13 @@ from .storage import StorageConflict
 from .output_stream import InteractionOutputStream
 from .tools import build_progress_tool
 from .heartbeat import scheduled_finish, supports_heartbeat_pruning, wrap_heartbeat_prune_guard
+from .inbox import (
+    READ_INBOX_MESSAGES_TOOL_NAME,
+    SessionInboxGuard,
+    build_read_inbox_messages_tool,
+    compose_inbox_guidance_factory,
+    wrap_inbox_finish_guard,
+)
 from .reminder_tools import ReminderTools
 from .sessions import SessionRuntime
 from .scheduler import AgentScheduler, Reminders, SchedulerSettings
@@ -165,13 +172,16 @@ class Agent:
                   _repository=None, _control=None, _reminder_repository=None, _session_tools=(), _role=None,
                   _guidance_factory=_UNSET, _tool_hooks=_UNSET, _prompt_options: PromptOptions | None = None,
                   _dynamic_context_provider=_UNSET, _auto_index_memory=_UNSET,
-                  created_at=None, advance_head: bool = True, _display=None, _event_sink=None):
+                  created_at=None, advance_head: bool = True, _display=None, _event_sink=None,
+                  _inbox_guard: SessionInboxGuard | None = None):
         if self._closed:
             raise RuntimeError('Agent 已关闭')
         if type(advance_head) is not bool:
             raise ValueError('advance_head 必须为布尔值')
         if _prompt_options is not None and not isinstance(_prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
+        if _inbox_guard is not None and not isinstance(_inbox_guard, SessionInboxGuard):
+            raise TypeError('_inbox_guard 必须为 SessionInboxGuard 实例或 None')
         effective_dynamic_provider = (
             self.dynamic_context_provider
             if _dynamic_context_provider is _UNSET
@@ -354,6 +364,27 @@ class Agent:
             effective_guidance = self.guidance_factory if _guidance_factory is _UNSET else _guidance_factory
             if effective_guidance is not None and not callable(effective_guidance):
                 raise TypeError('guidance_factory 必须可调用或为 None')
+            observer = None
+            use_inbox_guard = (
+                _inbox_guard is not None
+                and _inbox_guard.policy.is_active
+                and task.source in ('user', 'business')
+            )
+            if use_inbox_guard:
+                if not any(entry.name == READ_INBOX_MESSAGES_TOOL_NAME for entry in entries):
+                    entries.append(attach_hooks(build_read_inbox_messages_tool(_inbox_guard)))
+                entries = [
+                    wrap_inbox_finish_guard(
+                        entry,
+                        _inbox_guard,
+                        has_streamed_final=lambda: bool(observer is not None and observer.active and observer.kind == 'final'),
+                    )
+                    if entry.name == 'finish_task'
+                    else entry
+                    for entry in entries
+                ]
+                if _inbox_guard.policy.mid_turn_notice:
+                    effective_guidance = compose_inbox_guidance_factory(effective_guidance, _inbox_guard)
             effective_prompt_options = self.prompt_options if _prompt_options is None else _prompt_options
             # 按已装配工具集合与继承工作区内容解析开关；后续动态追加的记忆工具不影响工作区与压缩判断。
             has_nonempty_workspace = (
@@ -451,16 +482,19 @@ class Agent:
                     dynamic_context = raw_dynamic
 
             # 仅当本轮工具声明了 session 作用域缓存池时才按 (owner, tree_id) 绑定并钉住。
+            suppress_preview = _inbox_guard.should_suppress_preview if use_inbox_guard else None
             if core.registry.has_pools('session'):
                 session_cache = self.cache_scopes.get(owner, tree_id)
                 with session_cache.pin():
                     result = await core.run(request, journal=journal, publish=publish,
                         publish_progress=progress, output_observer=observer,
-                        _session_cache=session_cache, dynamic_context=dynamic_context)
+                        _session_cache=session_cache, dynamic_context=dynamic_context,
+                        _should_suppress_preview=suppress_preview)
             else:
                 result = await core.run(request, journal=journal, publish=publish,
                     publish_progress=progress, output_observer=observer,
-                    dynamic_context=dynamic_context)
+                    dynamic_context=dynamic_context,
+                    _should_suppress_preview=suppress_preview)
             # 核心循环已落库终态并释放租约，立即停止续租协程以避免干扰后续索引与收尾。
             if lease_task is not None:
                 lease_task.cancel()

@@ -1,5 +1,5 @@
 """模式注入的临时请求提示协议与开场/周期进展提醒策略；每次运行独立持有状态。"""
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from math import isfinite
 import time
@@ -10,6 +10,7 @@ from .prompt.guidance import build_system_guidence_message
 if TYPE_CHECKING:
     from .model import CoreSettings
 
+INBOX_PRE_REPLY_INTERRUPT_CODE: Final[str] = 'inbox_pre_reply_interrupt'
 DEFAULT_OPENING_PROMPT: Final[str] = (
     '遇到需要多步检索或分析的复杂任务时，适时调用 emit_progress 向用户汇报阶段性进展；简单任务可直接完成。'
 )
@@ -19,7 +20,9 @@ DEFAULT_REMINDER_PROMPT: Final[str] = (
 
 
 class RequestGuidance(Protocol):
-    def before_request(self, round_number: int) -> dict[str, str] | None:
+    def before_request(
+        self, round_number: int,
+    ) -> dict[str, str] | list[dict[str, str]] | None | Awaitable[dict[str, str] | list[dict[str, str]] | None]:
         """返回本次模型请求专用消息；不写入历史、工作区或摘要。"""
         ...
 

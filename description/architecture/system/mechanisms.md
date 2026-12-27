@@ -24,6 +24,7 @@
 | 任务父链、持久化分支、全量树视图、工作区版本、节点计时与摘要重启恢复 | `tasks.py`、`sessions.py`、`runtime.py` | 支持 `parent_id` 历史分支/新根、`advance_head=False` 旁路探索、节点单调计时（`started_at`/`finished_at`/`duration_ms`）、`redirect(..., deferred=True)` 与 `TreeView`/`TreeNode` 只读全量视图，库内统一不委托消费者重写 |
 | 用户/树隔离、执行租约与自动故障恢复 | `agent.py`、`tasks.py`、`sessions.py`、`scheduler.py`、`runtime.py` | 绑定可信作用域与 `active_lease` 租约续期/失租防脑裂；支持租约过期自动僵尸收束、残留展示流收尾、心跳 `heartbeat_pending` 联动清理与可选零副作用重入队，默认不重放外部副作用 |
 | 持久化队列合并、毒丸隔离、重启恢复与优雅停机 | `sessions.py`、`runtime.py`、`agent.py` | 支持可配置分隔符（默认 `\n\n---\n\n`）、同源隔离、`supplemental` 保序去重与多维合并上限；前置确定性错误隔离为 `runtime_rejected:<id>`；提供无状态 `queue_status()`、`resume()` 与 `close(graceful=True, timeout=...)` |
+| 持久信箱排队与回答前检查（`InboxPolicy` / `SessionInboxGuard`） | `inbox.py`、`core/guidance.py`、`core/runtime.py`、`agent.py`、`sessions.py`、`runtime.py` | `queue` 模式默认启用，复用 `runtime_queue` 与同事务 `runtime_absorbed:<id>`；`finish_task` 前检查未提示兼容新消息并返回精简预览，支持 `read_inbox_messages` 原子消费或自主跳过、独立 `k` 上限防误杀、无闪烁流式预览抑制、被吸收句柄终态共享及可选 `mid_turn_notice` 步前提醒 |
 | 心跳失败终态对账 | `scheduler.py`、`tasks.py` | 通过 `SchedulerSettings.reconcile_failed_heartbeat` 在下次空闲 `tick()` 对已失败心跳节点补认时间戳，防止连续重触发 |
 | 应用大脑可选子包（`agent_core.brain`） | `brain/`、`pyproject.toml`（`brain-memory` / `brain-ops` / `brain` extras） | 并行提供单飞协调、双邮箱软中断与发前门禁、双通道 Skill、`hy-memory` 双轨记忆桥接、`ops-platform` 1:1 通道与多群协作通道（`agent_core.brain.group`）；接入详见[应用大脑子包接入指南](../../capability/application/brain.md) |
 | 公开消息记忆、统一向量、混合召回和来源复核 | `memory.py`、`vectors.py`、`agent.py` | 数据库可替换，来源语义固定；支持按内置记忆装配或 `auto_index_memory` 开关任务后自动索引（关闭时零向量化，后续检索按需补建） |

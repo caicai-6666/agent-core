@@ -276,12 +276,28 @@ async for event in replacement.events():
     yield event.sse()
 ```
 
-- 默认 `mode="queue"` 始终等待当前任务收尾。高优先级仅改变等待顺序。
+- 默认 `mode="queue"` 始终等待当前任务收尾，且默认启用持久信箱与回答前检查（见下节[信箱式排队与回答前检查](#信箱式排队与回答前检查)）。高优先级仅改变等待顺序。
 - `mode="interruptible"` 同样对普通提交排队。`await session.stop(task_id)` 等待停止并返回终态；`replace_task_id` 在旧任务确认 `superseded` 后优先接续。迟到的指令被拒绝，已进入最终工具收尾时以该工具的实际结果为准。可从运行时任务的 `task.started` 事件或 `session.active_task_id` 获取当前执行标识。
 - 停止时取消主模型生成；已进入的工具继续至结果与检查点确认。工具执行结果不确定时，旧任务失败，依赖其成功替代的指令不会开始。已提交的外部写入保留。工具自行阻塞时，安全切换需要等待工具返回。
 - `await task.result()` 返回 `AgentResult`，已打断任务抛出带终态的 `TaskInterrupted`。`task.events(after_sequence=0)` 可订阅任一模式并按 `after_sequence` 严格从 `after_sequence + 1` 断点续传（与 `AgentEvent.sequence` 及 `TreeNode.display.last_sequence` 共用同一单调序号源），断开订阅后执行继续。提交时传入 `preview=False` 可关闭候选正文预览，进度与已提交输出仍可观察。每个句柄保留最近 256 个事件；若 `after_sequence` 落在窗口之前或大于当前最新序号，抛出 `ReplayUnavailableError`（非法参数抛 `ValueError`），宿主可通过 `tree()` 获取最新 `display` 快照（含实时 `streaming_messages` 与 `last_sequence`）后再续接。任务终态与最终 `display:<task_id>` 均先落库再推送终态 SSE 事件，避免前端收到终态瞬间回查 `tree()` 出现竞态。旧的 `agent.stream()` 仍沿用断流取消契约，同样输出单调 `sequence` 与 `id:` 帧。
 - `session.submit(..., parent_id=..., advance_head=..., deferred=...)` 支持指定历史父节点或 `None` 新根、以 `advance_head=False` 保留主线 `head`，以及 `replace_task_id` 与 `deferred=True` 组合；`await session.tree(include_display=True)` 返回当前会话对应任务树的全量只读 `TreeView`（活跃任务自动叠加内存实时 `streaming_messages` 与 `last_sequence`）。
 - `session.scheduler(...).start()` 显式开启已有心跳或提醒调度。已到期提醒优先于等待中的普通业务输入，调度不抢占。冻结分身取得本体的调度器；内存会话的调度器随会话关闭。
+
+### 信箱式排队与回答前检查
+
+`AgentRuntime.create` / `restore` 与 `agent.sessions.persistent` / `memory` / `fork` 均支持可选参数 `inbox_policy: InboxPolicy | None = None`（从 `agent_core` 导出）。未显式传入时，`execution_mode="queue"` 默认启用 `InboxPolicy()`，`execution_mode="interruptible"` 默认使用 `InboxPolicy(enabled=False)`。驻留重开核对策略一致性，持久实例空闲驱逐后冷重绑自动保留原策略。
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `True`（`queue`） | 设为 `False` 或 `max_interrupts=0` 时均退回传统隔离排队（不装配 `read_inbox_messages`，也不触发步前提醒或回答前检查）。 |
+| `max_interrupts` | `2` | 单轮最多因兼容新消息暂缓 `finish_task` 的次数 `k`（非负整数）；独立于 `max_consecutive_errors`，不触发重复失败提醒。 |
+| `mid_turn_notice` | `False` | 默认执行中零打扰；设为 `True` 时在每轮模型请求前温和提醒未读兼容新消息，可与 `guidance_factory` 组合。 |
+| `max_batch_messages` | `None` | 可选单次 `read_inbox_messages` 最大消费条数（正整数或 `None` 全量拉取）。 |
+| `preview_max_chars` | `80` | 精简信箱预览单条正文最大字符数（正整数）。 |
+
+- **回答前检查与自主选择**：仅对 `source in ("user", "business")` 的活动任务启用。准备调用 `finish_task` 时若持久 `runtime_queue` 存在本轮尚未提示过的兼容新消息（`deferred=False`、`replace=None`、同 `source`、`parent_id="latest"`、同 `advance_head`）且未达上限，则暂缓收口并向模型返回精简预览（未读条数、到达时间、摘要、附件数，不含内部 ID）。模型可自主选择调用 `read_inbox_messages` 原子消费完整消息并调整回复，或直接再次调用 `finish_task` 放行当前回答（未读消息保留在队列由下一轮独立执行）。
+- **无闪烁流式预览规则**：开步前已存在可触发拦截的未提示新消息时，该轮自动关闭候选 `message.delta` 流式预览；若已向前端流式吐出最终正文后才到达新消息，则不再撤回或标记 `interrupted`，新消息留待下一轮处理。`preview=False` 时生成期间到达新消息照常触发回答前检查。
+- **被吸收句柄与跨进程联动**：`read_inbox_messages` 在同一 `storage.atomic` 事务内移除队列项并写入 `runtime_absorbed:<child_task_id>`。被吸收句柄会收到 `task.absorbed` 事件（`{"absorbed_by": active_task_id}`），并在宿主任务终态时共享同一结果或异常；跨进程观察者通过 `runtime_absorbed:<id>` 自动跟踪宿主权威终态，`activate()` 保持幂等。宿主自定义外发工具可复用 `SessionInboxGuard.check_before_send()`。
 
 ### 驻留与部署
 

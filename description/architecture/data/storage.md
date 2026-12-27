@@ -146,4 +146,6 @@ SQLite 用 FTS5 BM25 和精确余弦排序，中文逐字加二元组切分；�
 
 瞬时存储/基础设施异常仍保留原队列项供下次 `resume()` 重试。普通业务注入使用 `business` 来源，在当前及历史上下文中展示为业务系统任务，不作为用户口述内容进入记忆索引。
 
+`runtime_queue` 启用默认信箱式排队（`InboxPolicy`）时，不新增数据库表，仅在同一 `scope` 内新增轻量吸收映射键 `runtime_absorbed:<child_task_id>`（值为 `{"absorbed_by": "<active_task_id>", "absorbed_at": "<iso-utc>"}`）。模型调用 `read_inbox_messages` 消费兼容新消息时，通过 `storage.atomic` 在同一事务内更新 `runtime_queue` 并写入各被吸收项的 `runtime_absorbed:<id>`；跨进程观察者或重启恢复在 `task:<child_id>` 不存在时回查该映射键并跟踪 `absorbed_by` 宿主任务的权威终态（支持防环跳查），`activate()` 命中该映射键时幂等返回。被拦截的回答前检查轨迹仅存在于单次任务临时纠错上下文，不写入 `Task.exchanges`。
+
 冻结分身的基础快照与本体隔离，冷恢复或热复用均以已提交终态节点为准；分身结束后的工作区、轨迹及向量保存在独享内存库。本体的提醒写入使用本体作用域的版本校验。宿主自定义工具的数据库连接及副作用归宿主所有。

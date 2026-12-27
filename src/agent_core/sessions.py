@@ -5,7 +5,7 @@ import json
 import logging
 from collections import deque
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from math import isfinite
 from time import monotonic
@@ -17,6 +17,7 @@ from .core import AgentInput
 from .core.model import ContextInjection
 from .core.prompt import PromptOptions
 from .core.tool.hooks import normalize_tool_hooks
+from .inbox import InboxPolicy, SessionInboxGuard, default_inbox_policy
 from .memory import BUILTIN_MEMORY_TOOL_NAMES, extract_tool_names, validate_memory_tool_exclusivity
 from .model.question_tree import new_tree_id
 from .scheduler import Dispatch, Reminders, SchedulerSettings, utc_now
@@ -135,6 +136,7 @@ class SessionTask:
         self._events = deque(maxlen=256)
         self._sequence = 0
         self._result = self._error = None
+        self._absorbed_by: str | None = None
 
     async def activate(self):
         """显式激活待执行项；可重复调用，不重放任务。"""
@@ -214,6 +216,7 @@ class _Active:
     task: SessionTask
     control: _Control
     display: DisplayRecorder | None = None
+    absorbed: list[SessionTask] = field(default_factory=list)
 
 
 class Session:
@@ -228,6 +231,7 @@ class Session:
         self.prompt_options = None
         self.dynamic_context_provider = None
         self.auto_index_memory = None
+        self.inbox_policy: InboxPolicy = default_inbox_policy(mode)
         self._scheduler = None
         self.managed_heartbeat = None
         self._reminder_repository = reminder_repository
@@ -486,8 +490,15 @@ class Session:
                 items = queue.value['items'] if queue else []
                 entry = next((item for item in items if item['id']==task_id),None)
                 if entry is None:
-                    # 可能已被另一个执行者领取；先验证标识确实属于这棵树。
-                    await self.repository.load(task_id)
+                    # 可能已被另一个执行者领取或被活动任务吸收；先核实标识属于这棵树。
+                    try:
+                        await self.repository.load(task_id)
+                    except KeyError:
+                        absorbed = await self.repository.storage.read(
+                            self.repository.scope, 'runtime_absorbed:' + task_id
+                        )
+                        if absorbed is None:
+                            raise
                     break
                 if not entry.get('deferred'):
                     break
@@ -616,6 +627,59 @@ class Session:
             try:
                 task, _ = await self.repository.load(identifier)
             except KeyError:
+                absorbed_rec = await self.repository.storage.read(
+                    self.repository.scope, 'runtime_absorbed:' + identifier
+                )
+                if absorbed_rec is not None:
+                    host_id = absorbed_rec.value.get('absorbed_by') if isinstance(absorbed_rec.value, dict) else None
+                    # 防环跳查：异常链或循环引用直接按失败收束，避免死循环或句柄挂起。
+                    visited = {identifier}
+                    while isinstance(host_id, str) and host_id:
+                        if host_id in visited:
+                            host_id = None
+                            break
+                        visited.add(host_id)
+                        next_absorbed = await self.repository.storage.read(
+                            self.repository.scope, 'runtime_absorbed:' + host_id
+                        )
+                        if next_absorbed is None or not isinstance(next_absorbed.value, dict):
+                            break
+                        next_host = next_absorbed.value.get('absorbed_by')
+                        if not isinstance(next_host, str) or not next_host:
+                            break
+                        host_id = next_host
+                    if not isinstance(host_id, str) or not host_id:
+                        await ticket.finish('failed', error=RuntimeError('吸收宿主任务记录不存在'))
+                        self._tickets.pop(identifier)
+                        self._task_guidance.pop(identifier, None)
+                        continue
+                    if ticket._absorbed_by != host_id:
+                        ticket._absorbed_by = host_id
+                        ticket.status = 'absorbed'
+                        await ticket.emit('task.absorbed', {'absorbed_by': host_id})
+                    try:
+                        host_task, _ = await self.repository.load(host_id)
+                    except KeyError:
+                        await ticket.finish('failed', error=RuntimeError('吸收宿主任务记录不存在'))
+                        self._tickets.pop(identifier)
+                        self._task_guidance.pop(identifier, None)
+                        continue
+                    if host_task.status == 'generating':
+                        continue
+                    if host_task.status == 'complete':
+                        try:
+                            result = host_task.cached_result()
+                        except StorageConflict as error:
+                            await ticket.finish('completed', error=error)
+                        else:
+                            await ticket.finish('completed', result=result)
+                    else:
+                        error = (TaskInterrupted(host_task.status) if host_task.status in ('cancelled', 'superseded')
+                                 else RuntimeError('任务执行失败，请回查任务记录'))
+                        await ticket.finish(host_task.status, error=error)
+                    self._tickets.pop(identifier)
+                    self._task_guidance.pop(identifier, None)
+                    continue
                 rejected = await self.repository.storage.read(self.repository.scope, 'runtime_rejected:' + identifier)
                 if rejected is None:
                     raise
@@ -788,7 +852,7 @@ class Session:
                         dispatch = Dispatch(item['source'], tree.version if tree else None, writes)
                         scheduled = item['source'] == 'reminder'
                         recorder = DisplayRecorder(repo, ticket.id, sink=None if scheduled else ticket._push)
-                        self._active = _Active(ticket, _Control(), display=recorder)
+                        active = self._active = _Active(ticket, _Control(), display=recorder)
                         ticket.status = 'running'
                 if waiting:
                     await asyncio.sleep(.05)
@@ -803,6 +867,22 @@ class Session:
                             if recovered is not None:
                                 continue
                     continue
+                async def _finish_active(status, *, result=None, error=None, rec=None):
+                    try:
+                        await ticket.finish(status, result=result, error=error, recorder=rec)
+                    except BaseException as finish_error:
+                        # 展示落库等收尾异常时，先将宿主与全部被吸收句柄以同一异常实例收束，避免覆盖原始原因。
+                        if not ticket._done.is_set():
+                            await ticket.finish('failed', error=finish_error)
+                        for child in list(active.absorbed):
+                            if not child._done.is_set():
+                                await child.finish('failed', error=finish_error)
+                        raise
+                    # 被吸收任务保持在 _tickets 中直到宿主终态，统一共享相同结果或异常。
+                    for child in list(active.absorbed):
+                        if not child._done.is_set():
+                            await child.finish(status, result=result, error=error)
+
                 try:
                     if self._stopping:
                         return
@@ -813,6 +893,33 @@ class Session:
                         if task_guidance is not _UNSET
                         else (self.guidance_factory if self.guidance_factory is not None else _UNSET)
                     )
+                    inbox_guard = None
+                    if item['source'] in ('user', 'business') and self.inbox_policy.is_active:
+                        async def _on_absorbed(consumed_items):
+                            async with self._lock:
+                                for consumed in consumed_items:
+                                    child_id = consumed.get('id')
+                                    if not isinstance(child_id, str):
+                                        continue
+                                    child_ticket = self._tickets.get(child_id)
+                                    if child_ticket is None or child_ticket._done.is_set():
+                                        continue
+                                    if child_ticket._absorbed_by == ticket.id:
+                                        continue
+                                    child_ticket._absorbed_by = ticket.id
+                                    child_ticket.status = 'absorbed'
+                                    await child_ticket.emit('task.absorbed', {'absorbed_by': ticket.id})
+                                    active.absorbed.append(child_ticket)
+
+                        inbox_guard = SessionInboxGuard(
+                            repository=repo,
+                            active_task_id=ticket.id,
+                            active_source=item['source'],
+                            active_advance_head=effective_advance_head,
+                            active_owner_id=self.runtime.agent.owner_id,
+                            policy=self.inbox_policy,
+                            on_absorbed=_on_absorbed,
+                        )
                     result = await self.runtime.agent.run(item['question'], owner=self.owner, tree_id=self.id,
                         task_id=ticket.id, parent_id=effective_parent_id, advance_head=effective_advance_head,
                         attachments=item['attachments'], thinking_effort=item['thinking_effort'],
@@ -820,7 +927,8 @@ class Session:
                         publish=scheduler.publish if scheduled and scheduler else None,
                         _preview=False if scheduled else item.get('preview', True),
                         _repository=repo, _reminder_repository=self._reminder_repository, _session_tools=self.tools,
-                        _control=self._active.control, _dispatch=dispatch, _role=self.role, created_at=item.get('created_at'),
+                        _control=active.control, _dispatch=dispatch, _role=self.role, created_at=item.get('created_at'),
+                        _inbox_guard=inbox_guard,
                         **({'_guidance_factory': effective_guidance} if effective_guidance is not _UNSET else {}),
                         **({'_tool_hooks': dict(self.tool_hooks)} if self.tool_hooks else {}),
                         **({'_prompt_options': self.prompt_options} if self.prompt_options is not None else {}),
@@ -828,57 +936,63 @@ class Session:
                         **({'_auto_index_memory': self.auto_index_memory} if self.auto_index_memory is not None else {}))
                 except StorageConflict as error:
                     # 入队/领取竞争只在请求仍留队且确有版本竞争时重选；非竞争冲突（如历史工作区已释放）直接出队失败。
-                    if not self._active.control.started:
+                    if not active.control.started:
                         if scheduled:
                             self._tickets.pop(ticket.id, None)
                             continue
                         if await self._is_dispatch_contention(dispatch):
                             continue
                         await self._reject_queued(ticket.id, {'error_type': 'StorageConflict', 'message': str(error)})
-                        await ticket.finish('failed', error=error)
+                        await _finish_active('failed', error=error)
                     else:
-                        await ticket.finish('failed', error=error, recorder=recorder)
+                        await _finish_active('failed', error=error, rec=recorder)
                 except (ValueError, TypeError, ValidationError, KeyError) as error:
                     # 确定性输入/校验错误在任务尚未正式开始前直接隔离出队，避免毒丸阻塞后续排队项。
-                    if not self._active.control.started:
+                    if not active.control.started:
                         if scheduled:
                             self._tickets.pop(ticket.id, None)
                             continue
                         msg = error.args[0] if isinstance(error, KeyError) and error.args and isinstance(error.args[0], str) else str(error)
                         await self._reject_queued(ticket.id, {'error_type': type(error).__name__, 'message': msg})
-                        await ticket.finish('failed', error=error)
+                        await _finish_active('failed', error=error)
                     else:
-                        await ticket.finish('failed', error=error, recorder=recorder)
+                        await _finish_active('failed', error=error, rec=recorder)
                 except asyncio.CancelledError:
-                    if not self._active.control.started:
+                    if not active.control.started:
                         if self._stopping:
                             return
                         raise
                     task, _ = await repo.load(ticket.id)
                     if task.status in ('cancelled', 'superseded'):
-                        await ticket.finish(task.status, error=TaskInterrupted(task.status), recorder=recorder)
+                        await _finish_active(task.status, error=TaskInterrupted(task.status), rec=recorder)
                     else:
-                        await ticket.finish('failed', error=StorageConflict('停止终态未确认，请回查任务'), recorder=recorder)
+                        await _finish_active('failed', error=StorageConflict('停止终态未确认，请回查任务'), rec=recorder)
                 except Exception as error:
-                    if not self._active.control.started:
+                    if not active.control.started:
                         if self._stopping:
                             return
                         raise
-                    await ticket.finish('failed', error=error, recorder=recorder)
+                    await _finish_active('failed', error=error, rec=recorder)
                 else:
-                    await ticket.finish('completed', result=result, recorder=recorder)
+                    await _finish_active('completed', result=result, rec=recorder)
                 finally:
                     self._active = None
                     if ticket._done.is_set():
                         self._tickets.pop(ticket.id, None)
                         self._task_guidance.pop(ticket.id, None)
+                    # 仅清理已收束的子句柄；若异常尚未收束句柄，留给外层统一以同一异常收尾。
+                    for child in list(active.absorbed):
+                        if child._done.is_set():
+                            self._tickets.pop(child.id, None)
+                            self._task_guidance.pop(child.id, None)
                     self.touched = monotonic()
         except Exception as error:
             # 瞬时存储或基础设施故障时保留持久队列供后续 resume() 重试，仅唤醒当前本地等待方。
             logger.warning('会话队列消费异常退出：%s', type(error).__name__)
             async with self._lock:
                 for ticket in self._tickets.values():
-                    await ticket.finish('failed', error=error)
+                    if not ticket._done.is_set():
+                        await ticket.finish('failed', error=error)
                 self._tickets.clear()
                 self._task_guidance.clear()
                 self._worker = self._active = None
@@ -937,7 +1051,8 @@ class SessionRuntime:
             raise StorageConflict('会话有等待、执行或恢复操作')
         session._expired = True
         for ticket in session._tickets.values():
-            await ticket.finish('expired',error=SessionExpired('本地任务句柄已释放；持久树可使用任务 ID 重新激活'))
+            if not ticket._done.is_set():
+                await ticket.finish('expired',error=SessionExpired('本地任务句柄已释放；持久树可使用任务 ID 重新激活'))
         session._tickets.clear()
         session._task_guidance.clear()
         # 调用者可以长期持有公开句柄，驱逐时必须主动释放深复制的历史与工作区。
@@ -986,7 +1101,7 @@ class SessionRuntime:
     async def _open(self, owner, identifier, kind, mode, baseline, reminders=None, tools=(), *, role=None,
                     retention=None, create=False, heartbeat=None, guidance_factory=None, tool_hooks=None,
                     prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
-                    auto_index_memory: bool | None = None):
+                    auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         if mode not in ('queue', 'interruptible') or not owner.strip() or not identifier.strip():
             raise ValueError('需要有效用户、会话标识和执行模式')
         if guidance_factory is not None and not callable(guidance_factory):
@@ -997,6 +1112,9 @@ class SessionRuntime:
             raise TypeError('dynamic_context_provider 必须可调用或为 None')
         if auto_index_memory is not None and type(auto_index_memory) is not bool:
             raise ValueError('auto_index_memory 必须为布尔值或 None')
+        if inbox_policy is not None and not isinstance(inbox_policy, InboxPolicy):
+            raise TypeError('inbox_policy 必须为 InboxPolicy 实例或 None')
+        effective_inbox_policy = inbox_policy if inbox_policy is not None else default_inbox_policy(mode)
         effective_auto_index_memory = self.agent.auto_index_memory if auto_index_memory is None else auto_index_memory
         selected = {tool for tool in tools if isinstance(tool, str)}
         use_memory = bool(selected & BUILTIN_MEMORY_TOOL_NAMES) if role is not None else self.agent.memory_tools
@@ -1027,7 +1145,8 @@ class SessionRuntime:
                         or existing.tool_hooks != normalized_hooks
                         or existing.prompt_options != effective_prompt_options
                         or existing.dynamic_context_provider != dynamic_context_provider
-                        or existing.auto_index_memory != effective_auto_index_memory):
+                        or existing.auto_index_memory != effective_auto_index_memory
+                        or existing.inbox_policy != effective_inbox_policy):
                     raise StorageConflict('同一会话已绑定其他形态或执行模式')
                 if heartbeat is not None and heartbeat != existing.managed_heartbeat:
                     raise StorageConflict('该树已绑定其他心跳策略')
@@ -1054,6 +1173,7 @@ class SessionRuntime:
             session.prompt_options = effective_prompt_options
             session.dynamic_context_provider = dynamic_context_provider
             session.auto_index_memory = effective_auto_index_memory
+            session.inbox_policy = effective_inbox_policy
             if kind == 'persistent':
                 policy_value = {'mode': mode}
                 if heartbeat is not None:
@@ -1098,30 +1218,30 @@ class SessionRuntime:
 
     async def persistent(self, *, owner, tree_id, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
                          prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
-                         auto_index_memory: bool | None = None):
+                         auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         return await self._open(owner, tree_id, 'persistent', mode, ContextInjection(), tools=tools,
                                 guidance_factory=guidance_factory, tool_hooks=tool_hooks,
                                 prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
-                                auto_index_memory=auto_index_memory)
+                                auto_index_memory=auto_index_memory, inbox_policy=inbox_policy)
 
     async def memory(self, *, owner, context=None, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
                      prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
-                     auto_index_memory: bool | None = None):
+                     auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         return await self._open(owner, new_tree_id(), 'memory', mode, context or ContextInjection(), tools=tools,
                                 guidance_factory=guidance_factory, tool_hooks=tool_hooks,
                                 prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
-                                auto_index_memory=auto_index_memory)
+                                auto_index_memory=auto_index_memory, inbox_policy=inbox_policy)
 
     async def fork(self, parent, *, task_id=None, mode='queue', tools=(), guidance_factory=None, tool_hooks=None,
                    prompt_options: PromptOptions | None = None, dynamic_context_provider=None,
-                   auto_index_memory: bool | None = None):
+                   auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
         if parent.runtime is not self or parent.kind != 'persistent':
             raise ValueError('冻结分身必须绑定本运行时的持久会话')
         snapshot = await parent.snapshot(task_id)
         return await self._open(parent.owner, new_tree_id(), 'fork', mode, snapshot, self.agent.repository(parent.owner, parent.id),
                                 tools, guidance_factory=guidance_factory, tool_hooks=tool_hooks,
                                 prompt_options=prompt_options, dynamic_context_provider=dynamic_context_provider,
-                                auto_index_memory=auto_index_memory)
+                                auto_index_memory=auto_index_memory, inbox_policy=inbox_policy)
 
     async def get(self, *, owner, session_id):
         async with self._lock:
