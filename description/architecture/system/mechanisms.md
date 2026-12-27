@@ -34,6 +34,7 @@
 | 文件备忘持久化、检索二次缩窄与可折叠分页查看 | `file_notes.py`、`core/tool/file_notes.py`、`adapters/sqlite.py`、`adapters/mysql.py` | 按 `scope` 隔离增删查（不覆盖写入），检索与分页共享 `scope='task'` `CachePool` 与签名资料页 |
 | SSE 候选预览、单调序号续传、持久化公开展示与无竞态终态 | `output_stream.py`、`tasks.py`、`agent.py`、`sessions.py`、`runtime.py` | 保留增量 JSON/Unicode 解码；统一单调 `sequence` 与 SSE `id:` 帧、支持 `after_sequence` 断点续传与 `ReplayUnavailableError`；`DisplayRecorder` 持久化非 delta 公开事件到 `display:<task_id>` 并在途叠加实时 `streaming_messages`，终态先落库再推流 |
 | 供应商替换、vLLM 默认可用适配 | `providers.py`、`infrastructure/` | 日常与可选 Embedding 分别注入（不使用内置记忆与自动索引时可省略 `embedding`） |
+| 通用 OpenAI-Compatible / 网关基础设施 | `config/openai_chat.py`、`infrastructure/openai_chat.py`、`infrastructure/gateway_tokenizer.py`、`infrastructure/local_tokenizer.py`、`core/context_budget/fifo.py` | 与 vLLM 栈平行：显式 `OpenAIChatProfile` 白名单（内置 `ENTRANCE_PROFILE` 等 5 组预设）、`tools.strict` 剥离、`json_schema` 提示词降级、网关 `/v1/tokenize`（含 `fifo_usage` 批量计数）、零依赖 `LocalTokenCounter` 动态 `usage` 校准及显式 `load_entrance_pass_file` |
 | wheel、包内模板、独立安装 | `pyproject.toml`、`assets/tool-tag/` | 无 `app.*` 或后端绝对路径依赖 |
 
 `core/journal.NodeJournal` 保留原低层协议供高级宿主适配；通常应使用 `Agent` 与 `Storage`，不要把旧 MySQL repository 接口当作新库的数据库必需接口。

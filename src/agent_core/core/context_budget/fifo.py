@@ -37,21 +37,38 @@ class FifoUsage:
     def full(self):return self.tokens * 20 >= self.budget * 19
 
 
-async def measure_fifo(request, context, accepted, *, trajectory_budget, count_text, dynamic_context: str | None = None):
-    summary_tokens = validate_count(await count_text(render_summary_section(context.summary))) if context.summary else 0
-    remaining = trajectory_budget - summary_tokens
-    if remaining <= 0:
-        raise ValueError('累计摘要耗尽轨迹预算')
-    counts = []
+async def measure_fifo(request, context, accepted, *, trajectory_budget, count_text, count_texts=None, dynamic_context: str | None = None):
+    history_segments = []
     # 取消、失败、调整方向均是封闭任务，保留各自结束语义；只有本轮仍为活动任务。
     for turn in context.turns:
         messages = render_history_messages(context.model_copy(update={'summary':None, 'turns':[turn]}))
-        counts.append(validate_count(await count_text(render_json(messages))))
+        history_segments.append(render_json(messages))
     active_messages = []
     if dynamic_context and dynamic_context.strip():
         active_messages.append({'role': 'user', 'content': dynamic_context})
     active_messages.extend([{'role': 'user', 'content': render_current_input(request)}, *accepted])
-    counts.append(validate_count(await count_text(render_json(active_messages))))
+    active_segment = render_json(active_messages)
+
+    if count_texts is not None:
+        segments = ([render_summary_section(context.summary)] if context.summary else []) + history_segments + [active_segment]
+        raw_counts = list(await count_texts(segments))
+        if len(raw_counts) != len(segments):
+            raise ValueError('批量 token 计数返回长度与输入片段数不一致')
+        validated = [validate_count(value) for value in raw_counts]
+        if context.summary:
+            summary_tokens, counts = validated[0], validated[1:]
+        else:
+            summary_tokens, counts = 0, validated
+    else:
+        summary_tokens = validate_count(await count_text(render_summary_section(context.summary))) if context.summary else 0
+        counts = []
+        for segment in history_segments:
+            counts.append(validate_count(await count_text(segment)))
+        counts.append(validate_count(await count_text(active_segment)))
+
+    remaining = trajectory_budget - summary_tokens
+    if remaining <= 0:
+        raise ValueError('累计摘要耗尽轨迹预算')
     return FifoUsage(tuple(counts), remaining, select_completed_prefix(counts, len(context.turns)))
 
 

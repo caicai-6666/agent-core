@@ -99,14 +99,20 @@ class AgentCore:
         return await count_chat_tokens(messages,tools,self.settings,generation=generation)
 
     async def count_text(self,text,generation):
-        """生产使用纯文本分词；隔离宿主沿用注入的计数器，不连接真实模型。"""
+        """生产使用纯文本分词；注入计数器提供 count_text 时直连纯文本接口，否则回退消息包装。"""
         if self.counter==self._count:
             return validate_count(await count_text_tokens(text,self.settings))
+        direct=getattr(self.counter,'count_text',None)
+        if callable(direct):
+            return validate_count(await direct(text))
         return validate_count(await self.counter([{'role':'user','content':text}],[],generation))
 
     async def fifo_usage(self,request,context,accepted,generation,trajectory_budget,*,dynamic_context: str | None = None):
+        batch_counter=getattr(self.counter,'count_texts',None) if self.counter!=self._count else None
         return await measure_fifo(request,context,accepted,trajectory_budget=trajectory_budget,
-            count_text=lambda text:self.count_text(text,generation),dynamic_context=dynamic_context)
+            count_text=lambda text:self.count_text(text,generation),
+            count_texts=batch_counter if callable(batch_counter) else None,
+            dynamic_context=dynamic_context)
 
     def generation(self,effort):
         return MLLMGenerationSettings.model_validate({**self.settings.generation.model_dump(),

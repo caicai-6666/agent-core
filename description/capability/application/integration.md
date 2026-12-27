@@ -124,6 +124,54 @@ print(result.answer)
 
 ---
 
+## 使用通用 OpenAI-Compatible 与公司网关适配器
+
+对于不提供 vLLM 扩展参数或 `/tokenize` 的云端 API 与公司网关（如 Entrance、DashScope、DeepSeek、SiliconFlow 或标准 OpenAI 接口），库提供与 vLLM 栈平行的基础设施：`OpenAIChatProfile`、`OpenAIChatSettings`、`OpenAIChatClient`、`gateway_counter`（`GatewayTokenCounter`）与 `local_token_counter`（`LocalTokenCounter`）。库同样不读取 `.env`、不硬编码私有域名或默认凭据路径。
+
+```python
+from agent_core import (
+    AgentRuntime,
+    ENTRANCE_PROFILE,
+    Models,
+    OpenAIChatClient,
+    OpenAIChatSettings,
+    gateway_counter,
+    load_entrance_pass_file,
+)
+
+# 仅在调用方显式传参时校验 0600 权限并内存读取（不设默认路径）。
+base_url, api_key = load_entrance_pass_file(pass_file_path)
+settings = OpenAIChatSettings(
+    base_url=base_url,
+    api_key=api_key,
+    model="deepseek-flash",
+    profile=ENTRANCE_PROFILE,
+    context_window_tokens=131072,
+)
+client = OpenAIChatClient(settings)
+# 网关提供 /v1/tokenize 时直接复用对话、单文本与批量文本计数（FIFO 自动单次批量计量）：
+counter = gateway_counter(settings)
+runtime = AgentRuntime(
+    models=Models(client, None, counter),
+    database=storage,
+    settings=settings,
+)
+```
+
+| 预设 Profile | 聊天路径 | `tokenize_path` | 思考开关字段 | 采样字段白名单 | `parallel_tool_calls` | `tools.strict` | `json_schema` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ENTRANCE_PROFILE` | `/v1/chat/completions` | `/v1/tokenize`（支持批量） | `enable_thinking` | `temperature`、`top_p` | 省略 | 剥离 | 提示词降级 |
+| `DASHSCOPE_PROFILE` | `/compatible-mode/v1/chat/completions` | `None` | `enable_thinking` | `temperature`、`top_p`、`presence_penalty`、`seed` | 支持 | 剥离 | 支持 |
+| `DEEPSEEK_PROFILE` | `/chat/completions` | `None` | `thinking: {"type": ...}` | `temperature`、`top_p` | 支持 | 剥离 | 提示词降级 |
+| `SILICONFLOW_PROFILE` | `/v1/chat/completions` | `None` | `enable_thinking` | `temperature`、`top_p` | 支持 | 剥离 | 支持 |
+| `STANDARD_OPENAI_PROFILE` | `/v1/chat/completions` | `None` | 省略 | `temperature`、`top_p`、`presence_penalty`、`seed` | 支持 | 保留 | 支持 |
+
+- **严格字段裁剪与错误码映射**：`OpenAIChatClient` 仅发送 `profile` 允许的采样与工具字段，自动剥离 `top_k`、`repetition_penalty`、`chat_template_kwargs` 及未授权键；不跟随 HTTP 重定向且忽略环境代理（`trust_env=False`）。错误响应与流中错误优先按 `profile.retryable_error_codes` / `profile.request_error_codes` 归类为 `MLLMUnavailableError` / `MLLMRequestError`，不泄露请求正文、地址或凭据。
+- **`json_schema` 降级语义**：当 `profile.supports_json_schema=False` 时，不发送 `response_format`，改为在本次请求副本的 `system` 消息末尾追加紧凑 Schema 约束（禁用工具与代码围栏），返回正文仍交由既有 `validate_model_json` 与纠错循环严格验收。
+- **网关分词与本地保守计数器**：`gateway_counter(settings)` 对接 `/v1/tokenize`（不占用推理侧 `'mllm'` 并发信号量），`Core.fifo_usage` 会自动调用其 `count_texts` 将历史轮次、摘要与活动消息合并为单次批量请求。若目标网关尚未提供 `/v1/tokenize`，可暂用零外部依赖的 `local_token_counter()`（支持 `OpenAIChatClient(settings, usage_observer=counter.observe_usage)` 按实际 `usage.prompt_tokens` 动态 EMA 校准，或通过 `tokenizer=...` 注入本地精确分词回调）。
+
+---
+
 ## 注册业务工具
 
 ```python
