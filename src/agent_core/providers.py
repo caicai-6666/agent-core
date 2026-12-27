@@ -13,10 +13,25 @@ from .config.openai_chat import (
     STANDARD_OPENAI_PROFILE,
     load_entrance_pass_file,
 )
+from .config.openai_embedding import (
+    DASHSCOPE_EMBEDDING_PROFILE,
+    ENTRANCE_EMBEDDING_PROFILE,
+    OpenAIEmbeddingProfile,
+    OpenAIEmbeddingSettings,
+    SILICONFLOW_EMBEDDING_PROFILE,
+    STANDARD_OPENAI_EMBEDDING_PROFILE,
+)
 from .infrastructure.gateway_tokenizer import GatewayTokenCounter, gateway_counter
 from .infrastructure.local_tokenizer import LocalTokenCounter, local_token_counter
 from .infrastructure.mllm import MLLMCompletion, MLLMClient
 from .infrastructure.openai_chat import OpenAIChatClient
+from .infrastructure.openai_embedding import (
+    EmbeddingError,
+    EmbeddingProviderNotReadyError,
+    EmbeddingRequestError,
+    EmbeddingUnavailableError,
+    OpenAIEmbeddingClient,
+)
 from .infrastructure.vllm_tokenizer import TokenizationError, TokenizationUnavailable, count_chat_tokens
 
 

@@ -170,6 +170,62 @@ runtime = AgentRuntime(
 - **`json_schema` 降级语义**：当 `profile.supports_json_schema=False` 时，不发送 `response_format`，改为在本次请求副本的 `system` 消息末尾追加紧凑 Schema 约束（禁用工具与代码围栏），返回正文仍交由既有 `validate_model_json` 与纠错循环严格验收。
 - **网关分词与本地保守计数器**：`gateway_counter(settings)` 对接 `/v1/tokenize`（不占用推理侧 `'mllm'` 并发信号量），`Core.fifo_usage` 会自动调用其 `count_texts` 将历史轮次、摘要与活动消息合并为单次批量请求。若目标网关尚未提供 `/v1/tokenize`，可暂用零外部依赖的 `local_token_counter()`（支持 `OpenAIChatClient(settings, usage_observer=counter.observe_usage)` 按实际 `usage.prompt_tokens` 动态 EMA 校准，或通过 `tokenizer=...` 注入本地精确分词回调）。
 
+### 向量模型适配器（`/v1/embeddings`）
+
+启用内置记忆检索或 `auto_index_memory=True` 且对接公司网关或非 vLLM OpenAI-Compatible 向量服务（如 `qwen3-vl-embedding`）时，可使用平行的 `OpenAIEmbeddingProfile`、`OpenAIEmbeddingSettings` 与 `OpenAIEmbeddingClient`（均从顶层 `agent_core` 导出，满足 `EmbeddingProvider` 协议）：
+
+```python
+from agent_core import (
+    AgentRuntime,
+    ENTRANCE_EMBEDDING_PROFILE,
+    ENTRANCE_PROFILE,
+    Models,
+    OpenAIChatClient,
+    OpenAIChatSettings,
+    OpenAIEmbeddingClient,
+    OpenAIEmbeddingSettings,
+    gateway_counter,
+    load_entrance_pass_file,
+)
+
+base_url, api_key = load_entrance_pass_file(pass_file_path)
+chat_settings = OpenAIChatSettings(
+    base_url=base_url,
+    api_key=api_key,
+    model="deepseek-flash",
+    profile=ENTRANCE_PROFILE,
+    context_window_tokens=131072,
+)
+embedding_settings = OpenAIEmbeddingSettings(
+    base_url=base_url,
+    api_key=api_key,
+    model="qwen3-vl-embedding",
+    space_id="entrance:qwen3-vl-embedding:4096:qwen_instruct",
+    dimensions=4096,
+    profile=ENTRANCE_EMBEDDING_PROFILE,
+    input_format="qwen_instruct",  # 默认查询拼接 Instruct/Query 模板，文档原样透传
+    send_dimensions=False,         # 未确认网关开启 MRL 截断前保持关闭
+)
+chat = OpenAIChatClient(chat_settings)
+embedding = OpenAIEmbeddingClient(embedding_settings)
+runtime = AgentRuntime(
+    models=Models(chat, embedding, gateway_counter(chat_settings)),
+    database=storage,
+    settings=chat_settings,
+)
+```
+
+| 预设 Profile | 向量路径 | `encoding_format` | `dimensions`（MRL） | `user` 字段 | `max_batch_size` |
+| --- | --- | --- | --- | --- | --- |
+| `ENTRANCE_EMBEDDING_PROFILE` | `/v1/embeddings` | 发送 `"float"` | 默认关闭（可显式放开） | 支持 | `32` |
+| `STANDARD_OPENAI_EMBEDDING_PROFILE` | `/v1/embeddings` | 发送 `"float"` | 支持 | 支持 | `64` |
+| `DASHSCOPE_EMBEDDING_PROFILE` | `/compatible-mode/v1/embeddings` | 发送 `"float"` | 支持 | 省略 | `10` |
+| `SILICONFLOW_EMBEDDING_PROFILE` | `/v1/embeddings` | 发送 `"float"` | 不支持 | 省略 | `32` |
+
+- **输入格式与防误拼**：`input_format` 支持 `"plain"`（默认，按 `query_prefix` / `document_prefix` 拼接）、`"qwen_instruct"`（查询渲染为 `Instruct: <query_instruction>\nQuery: <text>`，文档仅允许可选 `document_prefix`；要求 `query_prefix=""`）与 `"vllm_chatml"`（复用既有 ChatML 检索指令；要求两项前缀均为空）。更换模型、维度、输入格式或归一化策略时必须同步更换 `space_id`。
+- **白名单请求、自动分批与强校验**：严格按 `profile` 控制是否携带 `encoding_format="float"`、`dimensions`、`user`；自动按 `batch_size`（默认取 `profile.max_batch_size`）分批请求并按 `data[*].index` 排序还原。返回结果强校验数量、连续整数索引、维度、有限浮点数与非零向量，以及可选 `usage` 计数。
+- **并发池隔离、重试与零泄露错误分类**：独立使用 `'embedding'` 并发信号量，不与推理侧 `'mllm'` 抢占配额；重试退避（优先解析 `429`/`503` 的数值型 `Retry-After` 秒数，上限 5s）在信号量外执行。错误优先按 `profile.retryable_error_codes` / `profile.request_error_codes` 归类为 `EmbeddingUnavailableError`（可重试）、`EmbeddingProviderNotReadyError`（`404`，不重试）或 `EmbeddingRequestError`（非可重试 `4xx`/重定向/协议校验失败），禁止跟随 HTTP 重定向与环境代理（`trust_env=False`），异常消息不含输入正文、地址或密钥。
+
 ---
 
 ## 注册业务工具
