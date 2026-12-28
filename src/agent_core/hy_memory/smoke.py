@@ -16,6 +16,7 @@ import asyncio
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -130,6 +131,10 @@ async def _execute_smoke_in_silenced_process(spec: dict[str, Any]) -> HyMemorySm
     else:
         tmp_dir = Path(tempfile.mkdtemp(prefix='hy_memory_smoke_'))
 
+    # 在配置载入与三方初始化前显式收口日志/数据目录至临时目录，禁止继承父进程 MEMORY_LOG_DIR。
+    os.environ['MEMORY_DATA_DIR'] = str(tmp_dir)
+    os.environ['MEMORY_LOG_DIR'] = str(tmp_dir / 'logs')
+
     t_start = time.perf_counter()
     stage = 'config'
     add_ok = False
@@ -191,6 +196,14 @@ async def _execute_smoke_in_silenced_process(spec: dict[str, Any]) -> HyMemorySm
                 if error_stage is None:
                     error_stage = 'close'
                     error_type = type(exc).__name__
+        hy_logger = logging.getLogger('hy_memory')
+        for handler in list(hy_logger.handlers):
+            if isinstance(handler, logging.FileHandler):
+                hy_logger.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     temp_dir_cleaned = not tmp_dir.exists()
@@ -223,9 +236,11 @@ async def _execute_smoke_in_silenced_process(spec: dict[str, Any]) -> HyMemorySm
 
 
 def _run_worker(spec: dict[str, Any]) -> int:
-    # 复制原始 stdout 句柄用于回传白名单 JSON，随后从 OS fd 层屏蔽三方库 stdout/stderr 输出。
+    # 复制原始 stdout 句柄用于回传白名单 JSON，随后从 OS fd 层屏蔽输出并仅在 worker 子进程禁用 logging，
+    # 确保覆盖 initialize、初始化异常与 close 全生命周期，且不影响主进程日志策略。
     result_fd = os.dup(1)
     devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    logging.disable(sys.maxsize)
     try:
         os.dup2(devnull_fd, 1)
         os.dup2(devnull_fd, 2)
@@ -302,6 +317,8 @@ def run_hy_memory_smoke_isolated(
     secrets, hosts = extract_hy_memory_sensitive_values(check_cfg)
 
     env = os.environ.copy()
+    env.pop('MEMORY_LOG_DIR', None)
+    env.pop('MEMORY_DATA_DIR', None)
     env.setdefault('PYTHONNOUSERSITE', '1')
     proc = subprocess.run(
         [sys.executable, '-m', 'agent_core.hy_memory.smoke', '--stdin-config'],

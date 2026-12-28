@@ -128,7 +128,7 @@ engine = HyMemoryEngine(
 `hy-memory` 三方库会在其自身 `hy_memory` logger 的 handler 上输出含请求地址（如 `/v1/embeddings` 完整 URL）的 INFO 日志。为避免真实网关域名或凭据泄露到终端、测试输出或日志采集平台，本模块提供两项显式、可逆的防护能力（均不修改宿主全局 root logger 策略，也不影响既有 vLLM 行为）：
 
 1. **按 handler 挂载脱敏 Filter**：宿主在 `await engine.initialize()` 之后可按需调用 `install_hy_memory_log_redaction(config)`，将 `HyMemoryLogRedactionFilter` 挂载到 `hy_memory` logger 现有 handlers 上（覆盖 `hy_memory.core.embed_service` 等子 logger 的传播日志与异常堆栈，将显式密钥/令牌替换为 `<REDACTED_KEY>`、`Bearer <REDACTED>`，显式域名/URL 替换为 `<REDACTED_HOST>`）；退出时可通过 `uninstall_hy_memory_log_redaction(attachments)` 卸载。
-2. **隔离子进程安全冒烟入口**：使用真实通行证验证 `initialize -> add_chat -> search -> close` 时，必须通过 `python -m agent_core.hy_memory.smoke --pass-file <path>` 或 `run_hy_memory_smoke_isolated(...)` 运行。子进程在导入/初始化三方库前从 OS fd 层屏蔽 stdout/stderr，并在初始化后挂载日志脱敏 Filter，结束后自动删除临时存储目录，仅输出严格白名单 JSON 汇总（`ok`、`add_ok`、`search_ok`、`search_total_count`、`search_buckets`、耗时与 `temp_dir_cleaned`）。
+2. **隔离子进程安全冒烟入口**：使用真实通行证验证 `initialize -> add_chat -> search -> close` 时，必须通过 `python -m agent_core.hy_memory.smoke --pass-file <path>` 或 `run_hy_memory_smoke_isolated(...)` 运行。子进程在加载配置与初始化三方库前即执行 `logging.disable(sys.maxsize)`、从 OS fd 层屏蔽 stdout/stderr，并将 `MEMORY_DATA_DIR` / `MEMORY_LOG_DIR` 显式收口到临时目录（同时由 `run_hy_memory_smoke_isolated` 剥离父进程同名环境变量），全生命周期覆盖 `initialize`、初始化异常与 `close()`，不改动主进程全局日志策略；初始化后仍挂载脱敏 Filter 并在清理临时目录前关闭移除 `hy_memory` 的 `FileHandler`，仅向调用方输出严格白名单 JSON 汇总（`ok`、`add_ok`、`search_ok`、`search_total_count`、`search_buckets`、耗时与 `temp_dir_cleaned`）。
 
 ```bash
 python -m agent_core.hy_memory.smoke \
