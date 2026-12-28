@@ -15,6 +15,15 @@ from .config import (
     HyMemoryOutputTokenParameter,
     HyMemoryReasoningEffort,
 )
+from .redaction import (
+    HyMemoryLogRedactionFilter,
+    contains_hy_memory_sensitive_text,
+    extract_hy_memory_sensitive_values,
+    install_hy_memory_log_redaction,
+    redact_hy_memory_text,
+    redact_hy_memory_text_for_config,
+    uninstall_hy_memory_log_redaction,
+)
 from .service import HyMemoryService
 from .tools import (
     DEFAULT_HY_MEMORY_PROFILE,
@@ -68,12 +77,14 @@ __all__ = [
     'HyMemoryEngine',
     'HyMemoryError',
     'HyMemoryLLMProtocol',
+    'HyMemoryLogRedactionFilter',
     'HyMemoryMode',
     'HyMemoryNotConfiguredError',
     'HyMemoryOperationError',
     'HyMemoryOutputTokenParameter',
     'HyMemoryReasoningEffort',
     'HyMemoryService',
+    'HyMemorySmokeResult',
     'HyMemoryStore',
     'HyMemoryToolError',
     'HyMemoryToolPreset',
@@ -100,4 +111,27 @@ __all__ = [
     'WorkingArchiveResult',
     'build_hy_memory_config_dict',
     'build_hy_memory_tools',
+    'contains_hy_memory_sensitive_text',
+    'count_hy_memory_search_results',
+    'extract_hy_memory_sensitive_values',
+    'install_hy_memory_log_redaction',
+    'redact_hy_memory_text',
+    'redact_hy_memory_text_for_config',
+    'run_hy_memory_smoke_isolated',
+    'uninstall_hy_memory_log_redaction',
 ]
+
+_LAZY_SMOKE_EXPORTS = {
+    'HyMemorySmokeResult',
+    'count_hy_memory_search_results',
+    'run_hy_memory_smoke_isolated',
+}
+
+
+def __getattr__(name: str):
+    # 延迟加载 smoke 模块，避免 `python -m agent_core.hy_memory.smoke` 触发 runpy 重复导入告警。
+    if name in _LAZY_SMOKE_EXPORTS:
+        from . import smoke as _smoke
+
+        return getattr(_smoke, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
