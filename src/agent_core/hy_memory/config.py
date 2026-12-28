@@ -15,10 +15,13 @@ from pydantic import (
     StrictStr,
     TypeAdapter,
     field_validator,
+    model_validator,
 )
 
 HyMemoryMode = Literal['lite', 'pro', 'ultra']
 HyMemoryReasoningEffort = Literal['low', 'medium', 'high', 'xhigh']
+HyMemoryLLMProtocol = Literal['vllm', 'entrance', 'openai_compatible']
+HyMemoryOutputTokenParameter = Literal['max_tokens', 'max_completion_tokens']
 
 _COLLECTION_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
@@ -42,7 +45,7 @@ def _require_clean_identifier(value: str, *, label: str) -> str:
 class HyMemoryConfig(BaseModel):
     """通用 `hy-memory` 双轨长期记忆引擎配置（支持多作用域共享同一本地存储与模型客户端）。"""
 
-    model_config = ConfigDict(frozen=True, extra='forbid')
+    model_config = ConfigDict(frozen=True, extra='forbid', hide_input_in_errors=True)
 
     enabled: bool = Field(default=True, strict=True, description='是否启用双轨长期记忆引擎。')
     storage_dir: Path = Field(description='本地持久化目录（存放图库、向量库与同步状态）。')
@@ -60,7 +63,15 @@ class HyMemoryConfig(BaseModel):
     llm_base_url: str | None = Field(default=None, description='记忆专用对话模型服务根地址。')
     llm_model: str | None = Field(default=None, description='记忆专用对话模型名称。')
     llm_api_key: SecretStr = Field(default_factory=lambda: SecretStr(''), description='记忆专用对话模型凭据。')
-    llm_enable_thinking: bool = Field(default=True, strict=True, description='调用本地 vLLM 记忆抽取与归纳时是否开启 thinking 模式。')
+    llm_protocol: HyMemoryLLMProtocol = Field(
+        default='vllm',
+        description='记忆 LLM 协议形态：vllm / entrance / openai_compatible。',
+    )
+    llm_output_token_parameter: HyMemoryOutputTokenParameter | None = Field(
+        default=None,
+        description='记忆 LLM 输出上限参数名；留空时按 llm_protocol 自动推导。',
+    )
+    llm_enable_thinking: bool = Field(default=True, strict=True, description='记忆抽取与归纳时是否开启 thinking 模式（仅 vllm 与 entrance 协议透传）。')
     llm_reasoning_effort: HyMemoryReasoningEffort | None = Field(default='medium', description='thinking 推理强度。')
     llm_temperature: float = Field(default=0.2, ge=0.0, le=2.0, allow_inf_nan=False, description='记忆抽取请求温度。')
     llm_max_tokens: int = Field(default=4096, ge=256, le=32768, strict=True, description='通用输出上限（预留 thinking 预算）。')
@@ -96,7 +107,7 @@ class HyMemoryConfig(BaseModel):
             raise ValueError('模型服务地址不能包含凭据、查询参数或片段')
         return normalized
 
-    @field_validator('llm_model', 'embedding_model', 'llm_reasoning_effort', mode='before')
+    @field_validator('llm_model', 'embedding_model', 'llm_reasoning_effort', 'llm_output_token_parameter', mode='before')
     @classmethod
     def _normalize_optional_str(cls, value: object) -> object:
         return _empty_to_none(value)
@@ -130,10 +141,28 @@ class HyMemoryConfig(BaseModel):
             raise ValueError('collection_name 仅允许 1-64 位字母、数字、下划线或短横线')
         return value
 
+    @model_validator(mode='after')
+    def _validate_llm_protocol(self) -> 'HyMemoryConfig':
+        if self.llm_protocol == 'entrance' and self.llm_output_token_parameter == 'max_tokens':
+            raise ValueError(
+                'llm_protocol="entrance" 不允许使用 llm_output_token_parameter="max_tokens"，'
+                '请保持留空或显式设为 "max_completion_tokens"'
+            )
+        return self
+
+    @property
+    def resolved_llm_output_token_parameter(self) -> HyMemoryOutputTokenParameter:
+        """按显式配置或协议形态推导 `hy-memory` LLM 输出上限参数名。"""
+        if self.llm_output_token_parameter is not None:
+            return self.llm_output_token_parameter
+        return 'max_tokens' if self.llm_protocol == 'vllm' else 'max_completion_tokens'
+
 
 __all__ = [
     'HyMemoryConfig',
+    'HyMemoryLLMProtocol',
     'HyMemoryMode',
+    'HyMemoryOutputTokenParameter',
     'HyMemoryReasoningEffort',
     '_COLLECTION_NAME_RE',
     '_empty_to_none',

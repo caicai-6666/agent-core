@@ -10,6 +10,8 @@ Python 3.11+。库不读取 `.env`，不依赖知识沉淀后端，调用方提�
 pip install "agent-core @ git+https://github.com/caicai-6666/agent-core.git@main"
 # 需要内置通用 PDF 查看工具（view_pdf）或 MySQL 适配时可按需安装可选依赖：
 pip install "agent-core[pdf,mysql] @ git+https://github.com/caicai-6666/agent-core.git@main"
+# 需要启用通用 hy-memory 长期记忆工具集时：
+pip install "agent-core[hy-memory] @ git+https://github.com/caicai-6666/agent-core.git@main"
 # 需要启用应用大脑（BrainRuntime）双轨记忆或跨平台通道时：
 pip install "agent-core[brain] @ git+https://github.com/caicai-6666/agent-core.git@main"
 # 也可单独拆选：agent-core[brain-memory] 或 agent-core[brain-ops]
@@ -20,6 +22,7 @@ pip install "agent-core[brain] @ git+https://github.com/caicai-6666/agent-core.g
 新接入可用 `AgentRuntime` 绑定模型与数据库，以 `create` 新建树、以 `restore` 恢复树或派生冻结分身。业务侧通过 `await agent.generate(...)` 提交任务，返回的句柄支持等待结果及订阅事件。[树实例接口和使用示例](description/capability/application/integration.md#树实例接口)
 
 - [接入指南](description/capability/application/integration.md)：模型（vLLM 与通用 OpenAI-Compatible / 网关适配 `OpenAIChatClient` / `OpenAIEmbeddingClient` / `gateway_counter` / `local_token_counter` 及可选 Embedding）、业务角色、工具与普通/流式调用。
+- [通用 hy-memory 长期记忆工具](description/capability/application/hy-memory.md)：与内置记忆互斥的可选双轨长期记忆工具集，支持 `vllm` / `entrance` / `openai_compatible` 多协议配置。
 - [应用大脑子包接入](description/capability/application/brain.md)：可选并行子包，提供单飞常驻协调、收件箱守卫、双通道 Skill、`hy-memory` 双轨记忆与跨平台通道。
 - [统一会话运行时](description/capability/application/integration.md#统一会话运行时)：持久会话、内存会话、冻结分身、默认信箱式排队与回答前检查（`InboxPolicy`）、优先级队列及可打断交互。
 - [数据库适配契约](description/architecture/data/storage.md)：原子提交、任务树、记忆检索与故障恢复。

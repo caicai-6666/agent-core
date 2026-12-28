@@ -83,3 +83,40 @@ agent = await runtime.create(
 2. 宿主在每轮任务结束后调用 `await user_memory.on_turn_complete(run_evolve=True)` 完成待归档队列冲刷与按需后台 `evolve`。默认 `allow_current_turn_archive=False` 不暴露该参数，防止未接入后置回调时静默丢失归档请求。
 
 `agent_core.brain.memory` 基于本模块构建，在其上叠加 Brain 专属分类枚举（`BRAIN_MEMORY_PROFILE`）、`agent_id='brain'`、`service_state.json` 路径及 `BrainRuntime` 自动调度生命周期。
+
+---
+
+## LLM 协议形态与向量维度配置
+
+`HyMemoryConfig` 支持通过 `llm_protocol: HyMemoryLLMProtocol`（从 `agent_core.hy_memory` 导出）适配不同推理网关，并默认保持 `'vllm'` 向后兼容：
+
+| `llm_protocol` | 默认 `output_token_parameter` | `extra_body` 行为 | 说明 |
+| --- | --- | --- | --- |
+| `'vllm'`（默认） | `'max_tokens'` | 携带 `chat_template_kwargs`（`enable_thinking`、可选 `reasoning_effort`）；开启 thinking 时附加 `llm_agent_max_tokens` 覆盖 | 与既有本地 vLLM 部署 100% 一致 |
+| `'entrance'` | `'max_completion_tokens'` | 仅携带 `enable_thinking`；开启 thinking 时仅允许附加 `extra_body['max_completion_tokens']` | 严格适配公司 Entrance 网关白名单；严禁发送 `chat_template_kwargs`、`reasoning_effort` 或 `max_tokens`（显式传入 `llm_output_token_parameter='max_tokens'` 将在校验期抛出 `ValueError`） |
+| `'openai_compatible'` | `'max_completion_tokens'`（可显式覆写） | `None`（不发送任何私有扩展字段） | 适用于标准 OpenAI 或其他非 vLLM 兼容接口 |
+
+- **向量维度发送开关**：`embedding_send_dimensions=False`（默认）时，`embedder.embedding_dims` 置为 `0`（不向 `/v1/embeddings` 发送 `dimensions`），同时 `vector_store.embedding_dims` 保持为真实维度（如 `qwen3-vl-embedding` 原生 `2560`）；仅在明确启用 MRL 降维时设为 `True`。
+- **校验脱敏**：`HyMemoryConfig` 开启 `hide_input_in_errors=True`，校验失败的 `str`/`repr(ValidationError)` 不回显明文凭据或服务地址。
+
+```python
+from agent_core import load_entrance_pass_file
+from agent_core.hy_memory import HyMemoryConfig, HyMemoryEngine
+
+base_url, api_key = load_entrance_pass_file(pass_file_path)
+engine = HyMemoryEngine(
+    HyMemoryConfig(
+        storage_dir='./data/hy_memory',
+        llm_protocol='entrance',
+        llm_base_url=base_url,
+        llm_api_key=api_key,
+        llm_model='deepseek-flash',
+        llm_enable_thinking=False,
+        embedding_base_url=base_url,
+        embedding_api_key=api_key,
+        embedding_model='qwen3-vl-embedding',
+        embedding_dims=2560,
+        embedding_send_dimensions=False,
+    )
+)
+```

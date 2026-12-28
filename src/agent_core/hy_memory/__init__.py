@@ -10,7 +10,9 @@ from .client import (
 )
 from .config import (
     HyMemoryConfig,
+    HyMemoryLLMProtocol,
     HyMemoryMode,
+    HyMemoryOutputTokenParameter,
     HyMemoryReasoningEffort,
 )
 from .service import HyMemoryService
@@ -65,9 +67,11 @@ __all__ = [
     'HyMemoryConfig',
     'HyMemoryEngine',
     'HyMemoryError',
+    'HyMemoryLLMProtocol',
     'HyMemoryMode',
     'HyMemoryNotConfiguredError',
     'HyMemoryOperationError',
+    'HyMemoryOutputTokenParameter',
     'HyMemoryReasoningEffort',
     'HyMemoryService',
     'HyMemoryStore',

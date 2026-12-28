@@ -54,15 +54,24 @@ def _has_tool_trace(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _build_llm_extra_body(config: HyMemoryConfig) -> dict[str, Any]:
-    chat_template_kwargs: dict[str, Any] = {'enable_thinking': config.llm_enable_thinking}
-    if config.llm_enable_thinking and config.llm_reasoning_effort:
-        chat_template_kwargs['reasoning_effort'] = config.llm_reasoning_effort
-    extra_body: dict[str, Any] = {'chat_template_kwargs': chat_template_kwargs}
-    if config.llm_enable_thinking:
-        # 覆盖 hy-memory 部分子模块写死的 256/512/1200 等小额度，防止思考 token 耗尽输出配额。
-        extra_body['max_tokens'] = config.llm_agent_max_tokens
-    return extra_body
+def _build_llm_extra_body(config: HyMemoryConfig) -> dict[str, Any] | None:
+    """按 LLM 协议形态构造 `extra_body`，严禁向非 vLLM 网关泄露私有模板字段。"""
+    if config.llm_protocol == 'vllm':
+        chat_template_kwargs: dict[str, Any] = {'enable_thinking': config.llm_enable_thinking}
+        if config.llm_enable_thinking and config.llm_reasoning_effort:
+            chat_template_kwargs['reasoning_effort'] = config.llm_reasoning_effort
+        extra_body: dict[str, Any] = {'chat_template_kwargs': chat_template_kwargs}
+        if config.llm_enable_thinking:
+            # 覆盖 hy-memory 部分子模块写死的 256/512/1200 等小额度，防止思考 token 耗尽输出配额。
+            extra_body[config.resolved_llm_output_token_parameter] = config.llm_agent_max_tokens
+        return extra_body
+    if config.llm_protocol == 'entrance':
+        # Entrance 网关白名单拒绝 chat_template_kwargs、reasoning_effort 与 max_tokens。
+        entrance_extra: dict[str, Any] = {'enable_thinking': config.llm_enable_thinking}
+        if config.llm_enable_thinking:
+            entrance_extra['max_completion_tokens'] = config.llm_agent_max_tokens
+        return entrance_extra
+    return None
 
 
 def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
@@ -102,6 +111,7 @@ def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
             'agent_max_tokens': config.llm_agent_max_tokens,
             'timeout': config.llm_timeout_seconds,
             'max_retries': config.llm_max_retries,
+            'output_token_parameter': config.resolved_llm_output_token_parameter,
             'extra_body': _build_llm_extra_body(config),
         },
         'embedder': {

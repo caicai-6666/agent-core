@@ -169,6 +169,7 @@ runtime = AgentRuntime(
 - **严格字段裁剪与错误码映射**：`OpenAIChatClient` 仅发送 `profile` 允许的采样与工具字段，自动剥离 `top_k`、`repetition_penalty`、`chat_template_kwargs` 及未授权键；不跟随 HTTP 重定向且忽略环境代理（`trust_env=False`）。错误响应与流中错误优先按 `profile.retryable_error_codes` / `profile.request_error_codes` 归类为 `MLLMUnavailableError` / `MLLMRequestError`，不泄露请求正文、地址或凭据。
 - **`json_schema` 降级语义**：当 `profile.supports_json_schema=False` 时，不发送 `response_format`，改为在本次请求副本的 `system` 消息末尾追加紧凑 Schema 约束（禁用工具与代码围栏），返回正文仍交由既有 `validate_model_json` 与纠错循环严格验收。
 - **网关分词与本地保守计数器**：`gateway_counter(settings)` 对接 `/v1/tokenize`（不占用推理侧 `'mllm'` 并发信号量），`Core.fifo_usage` 会自动调用其 `count_texts` 将历史轮次、摘要与活动消息合并为单次批量请求。若目标网关尚未提供 `/v1/tokenize`，可暂用零外部依赖的 `local_token_counter()`（支持 `OpenAIChatClient(settings, usage_observer=counter.observe_usage)` 按实际 `usage.prompt_tokens` 动态 EMA 校准，或通过 `tokenizer=...` 注入本地精确分词回调）。
+- **1M 上下文窗口与 `hy-memory` 多协议协同**：`OpenAIChatSettings`、`RuntimeSettings` 与 `MLLMSettings` 的 `context_window_tokens` 均无隐蔽上限（可直接按模型真实窗口设为 `1_000_000` 并搭配 `max_completion_tokens=16384/32768/65536` 等大输出预算，3:7 工作区/轨迹预算按实际窗口放量，且仍强制要求 `max_completion_tokens < context_window_tokens`）。若同时使用 `agent_core.hy_memory` 长期记忆对接公司网关，需显式设置 `HyMemoryConfig(llm_protocol='entrance', ...)`，详见 [通用 hy-memory 长期记忆工具](hy-memory.md#llm-协议形态与向量维度配置)。
 
 ### 向量模型适配器（`/v1/embeddings`）
 
