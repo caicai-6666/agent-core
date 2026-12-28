@@ -22,6 +22,7 @@ from pydantic import (
 from ..core.tool import RegisteredTool
 from ..core.tool.feedback import with_feedback
 from ..core.tool.hooks import FeedbackOnlyHook
+from ..core.tool.progress import ToolProgress
 from ..core.tool.result import ToolExecution, ToolExecutionResult
 
 MemorySearchScope = Literal['all', 'cognition', 'experience']
@@ -1041,6 +1042,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_read_overview,
             return_types=('ordinary',),
+            progress=ToolProgress(type='recall', message='正在回忆长期记忆'),
             hooks=(FeedbackOnlyHook(_render_overview_feedback),),
         ),
         'recall_memory': RegisteredTool(
@@ -1050,6 +1052,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_recall,
             return_types=('ordinary',),
+            progress=ToolProgress(type='recall', message='正在回忆相关记忆'),
             hooks=(FeedbackOnlyHook(_make_render_recall_feedback(category_labels)),),
         ),
         'list_memories': RegisteredTool(
@@ -1059,6 +1062,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_list_memories,
             return_types=('ordinary',),
+            progress=ToolProgress(type='recall', message='正在回忆历史记忆'),
             hooks=(FeedbackOnlyHook(_make_render_list_memories_feedback(category_labels)),),
         ),
         'save_memory': RegisteredTool(
@@ -1068,6 +1072,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_save_memory,
             return_types=('ordinary',),
+            progress=ToolProgress(type='thinking', message='正在记下长期记忆'),
             hooks=(FeedbackOnlyHook(_make_render_save_memory_feedback(category_labels, active_profile.default_category)),),
         ),
         'update_memory': RegisteredTool(
@@ -1077,6 +1082,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_update_memory,
             return_types=('ordinary',),
+            progress=ToolProgress(type='thinking', message='正在更新长期记忆'),
             hooks=(FeedbackOnlyHook(_render_mutation_feedback),),
         ),
         'delete_memory': RegisteredTool(
@@ -1086,6 +1092,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_delete_memory,
             return_types=('ordinary',),
+            progress=ToolProgress(type='thinking', message='正在清理长期记忆'),
             hooks=(FeedbackOnlyHook(_render_mutation_feedback),),
         ),
         'list_work_history': RegisteredTool(
@@ -1095,6 +1102,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_list_work_history,
             return_types=('ordinary',),
+            progress=ToolProgress(type='recall', message='正在回忆过往工作记录'),
             hooks=(FeedbackOnlyHook(_render_work_history_feedback),),
         ),
         'archive_working_memory': RegisteredTool(
@@ -1108,6 +1116,7 @@ def build_hy_memory_tools(
             handler=_keep_workspace,
             executor=exec_archive_working,
             return_types=('ordinary',),
+            progress=ToolProgress(type='thinking', message='正在沉淀工作经验'),
             hooks=(FeedbackOnlyHook(_render_archive_working_feedback),),
         ),
     }

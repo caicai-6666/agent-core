@@ -48,6 +48,23 @@
 
 也支持通过 `include_tools`、`exclude_tools` 进一步按工具名裁剪，并通过 `MemoryToolProfile` 自定义 `save_memory` 的枚举分类（通用默认为 `preference` / `fact` / `decision` / `insight` / `other`）与工具描述。
 
+### 3. 默认执行进度提示（`ToolProgress`）
+
+`build_hy_memory_tools` 为 8 个工具显式配置默认 `progress`，工具执行完毕后由 `ToolRegistry` 自动复位为默认 `ToolProgress(type='thinking', message='正在思考')`：
+
+| 工具名 | `progress.type` | `progress.message` |
+| --- | --- | --- |
+| `read_memory_overview` | `'recall'` | `正在回忆长期记忆` |
+| `recall_memory` | `'recall'` | `正在回忆相关记忆` |
+| `list_memories` | `'recall'` | `正在回忆历史记忆` |
+| `list_work_history` | `'recall'` | `正在回忆过往工作记录` |
+| `save_memory` | `'thinking'` | `正在记下长期记忆` |
+| `update_memory` | `'thinking'` | `正在更新长期记忆` |
+| `delete_memory` | `'thinking'` | `正在清理长期记忆` |
+| `archive_working_memory` | `'thinking'` | `正在沉淀工作经验` |
+
+> **边界说明**：`type='recall'` 仅用于 `agent_core.hy_memory` 的 4 个检索工具；内置任务树记忆工具（`search_memory` 与 `view_memory_query`）保持原有 `type='thinking'` 不变。
+
 ---
 
 ## 最小装配与轮次收尾约定

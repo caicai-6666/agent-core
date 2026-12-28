@@ -300,7 +300,7 @@ async with aclosing(agent.stream("任务", owner=user_id, tree_id=tree_id)) as e
         yield event.sse()  # 宿主框架设置 text/event-stream
 ```
 
-事件包括 `task.started`、`progress`、`message.delta`、`message.completed`、`task.completed`、`task.failed`、`task.cancelled`、`task.superseded`、`task.cached` 和索引延期时的 `memory.deferred`。每个实时流式事件均分配从 `1` 起严格单调递增的 `AgentEvent.sequence`；`event.sse()` 在 `sequence > 0` 时输出带标准 SSE 序号头的 `id: <seq>\nevent: <type>\ndata: <json>\n\n`（兼容默认 `sequence=0` 的旧格式）。
+事件包括 `task.started`、`progress`、`message.delta`、`message.completed`、`task.completed`、`task.failed`、`task.cancelled`、`task.superseded`、`task.cached` 和索引延期时的 `memory.deferred`。其中 `progress` 载荷对应 `ToolProgress` 枚举（`thinking`、`online-search`、`external-expert`、`local-search`、`a2a`、`boardcast`、`recall`，其中 `recall` 专用于 `hy-memory` 长期记忆回忆检索，工具执行完毕后自动复位为默认 `thinking`）。每个实时流式事件均分配从 `1` 起严格单调递增的 `AgentEvent.sequence`；`event.sse()` 在 `sequence > 0` 时输出带标准 SSE 序号头的 `id: <seq>\nevent: <type>\ndata: <json>\n\n`（兼容默认 `sequence=0` 的旧格式）。
 
 `message.delta` 是候选预览；只有 `message.completed` 的 `status=completed` 才确认提交，`interrupted` 不可保存成正式答案。`task.completed` 包含最终 `AgentResult`。带正文转换钩子或条件交付的工具自动关闭预览，等待最终验收后发布。
 
