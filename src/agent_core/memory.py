@@ -90,17 +90,38 @@ _REASONING_KEY_RE = re.compile(r'(?:^|[_-])(?:reasoning|thinking)(?:$|[_-])')
 _CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _WHITESPACE_RE = re.compile(r'\s+')
 _DATA_URL_BASE64_RE = re.compile(
-    r'data:[^;\s]+;base64,[A-Za-z0-9+/=_-]+(?:\r?\n[A-Za-z0-9+/=_-]+)*',
+    r'data:'
+    r'(?:[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+)?'
+    r'(?:;[ \t]*[A-Za-z0-9!#$&^_.+-]+=(?:[^;,\s"\']+|"[^"]*"))*'
+    r';[ \t]*base64,'
+    r'(?:[A-Za-z0-9+/=_-]|%[0-9A-Fa-f]{2})+'
+    r'(?:(?:\r?\n|(?:\\r)?\\n)(?:[A-Za-z0-9+/=_-]|%[0-9A-Fa-f]{2})+)*',
     re.IGNORECASE,
 )
 _MIME_BASE64_RE = re.compile(
-    r'(?<![A-Za-z0-9+/=_-])(?:[A-Za-z0-9+/]{60,76}(?:\r?\n|(?:\\r)?\\n))+[A-Za-z0-9+/=]{1,76}(?:\r?\n|(?:\\r)?\\n)?(?![A-Za-z0-9+/=_-])'
+    r'(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{60,76}(?:\r?\n|(?:\\r)?\\n))+[A-Za-z0-9+/=]{1,76}(?:\r?\n|(?:\\r)?\\n)?(?![A-Za-z0-9+/=_-])'
 )
 _MIME_NEWLINE_RE = re.compile(r'(?:\\r)?\\n|\r?\n')
 _SHORT_BINARY_BASE64_RE = re.compile(
     r'(?<![A-Za-z0-9])(?:iVBORw0KGgo|/9j/4AAQ|R0lGODlh|R0lGODdh|JVBERi0|UEsDB)[A-Za-z0-9+/=_-]{16,}'
 )
-_BASE64_BLOB_RE = re.compile(r'[A-Za-z0-9+/=_-]{80,}')
+_HEX_LIKE_RE = re.compile(r'^[0-9a-fA-F_-]+$')
+_LOWER_RUN_RE = re.compile(r'[a-z]{4,}')
+_PATH_SEG_RE = re.compile(r'^(?:[a-z][a-z0-9]*|[A-Z][a-z0-9]*|[0-9]+)$')
+_WORD_DIGIT_ID_RE = re.compile(r'^[A-Za-z]{2,12}[0-9]{6,}[A-Za-z0-9]{0,6}$')
+# 与 (?:[A-Z]{1,4}[a-z]{2,}|[a-z]{3,})+ 语义等价，避免长纯小写前缀在尾字不匹配时产生指数回溯。
+_CAMEL_IDENT_RE = re.compile(
+    r'^(?:[a-z]{3,}|[A-Z]{1,4}[a-z]{2,})(?:[A-Z]{1,4}[a-z]{2,})*(?:[0-9]{1,8}[a-zA-Z0-9]{0,4})?$'
+)
+_BINARY_KEY_RE = re.compile(r'(?:^|[_-])(?:bytes|binary|blob)(?:$|[_-])')
+_URL_OR_B64_TOKEN_RE = re.compile(
+    r'(?P<url>(?:https?|ftp|wss?|file)://[^\s<>"\'\]\)]+)'
+    # 覆盖总长 ≥16 的填充型 10/11 字节 Base64（14+== 与 15+=），避免漏过 zeros_10_pad 等短二进制值。
+    r'|(?P<b64>(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{14}==|[A-Za-z0-9+/]{15}=|[A-Za-z0-9_-]{16,}={1,2}|[A-Za-z0-9_-]{14}==|[A-Za-z0-9_-]{15}=|[A-Za-z0-9_-]{24,})(?![A-Za-z0-9+/=_-]))'
+)
+_URL_QUERY_VAL_RE = re.compile(r'([?&][^=&#\s]+=)([^&#\s]+)')
+_STD_B64_RE = re.compile(r'^[A-Za-z0-9+/]+={0,2}$')
+_URLSAFE_B64_RE = re.compile(r'^[A-Za-z0-9_-]+={0,2}$')
 _MAX_JSON_REDACT_DEPTH = 6
 
 
@@ -215,6 +236,167 @@ def _should_redact_base64_field(value) -> bool:
     return False
 
 
+def _is_binary_bytes_key(key: str) -> bool:
+    return bool(_BINARY_KEY_RE.search(_normalize_key(key)))
+
+
+def _is_binary_bytes(raw: bytes) -> bool:
+    if not raw:
+        return False
+    if b'\x00' in raw:
+        return True
+    ctrl_count = sum(1 for byte in raw if (byte < 0x20 and byte not in (0x09, 0x0a, 0x0d)) or byte == 0x7f)
+    if ctrl_count >= 2 or (ctrl_count >= 1 and ctrl_count / len(raw) >= 0.05):
+        return True
+    try:
+        decoded = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return True
+    non_printable = sum(1 for ch in decoded if not ch.isprintable() and ch not in ('\t', '\r', '\n'))
+    return non_printable >= 2
+
+
+def _char_class(ch: str) -> int:
+    if 'A' <= ch <= 'Z':
+        return 1
+    if 'a' <= ch <= 'z':
+        return 2
+    if '0' <= ch <= '9':
+        return 3
+    return 4
+
+
+def _is_single_binary_bytes_b64(text: str) -> bool:
+    candidate = text.strip()
+    if len(candidate) < 8 or len(candidate) % 4 != 0:
+        return False
+    is_urlsafe = ('-' in candidate or '_' in candidate) and ('+' not in candidate and '/' not in candidate)
+    if is_urlsafe:
+        if not _URLSAFE_B64_RE.fullmatch(candidate):
+            return False
+    elif not _STD_B64_RE.fullmatch(candidate):
+        return False
+    try:
+        if is_urlsafe:
+            raw = base64.b64decode(candidate, altchars=b'-_', validate=True)
+        else:
+            raw = base64.b64decode(candidate, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return _is_binary_bytes(raw)
+
+
+def _should_redact_binary_bytes_value(value) -> bool:
+    if isinstance(value, str):
+        return _is_single_binary_bytes_b64(value)
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        return any(_is_single_binary_bytes_b64(item) for item in value)
+    return False
+
+
+def _is_raw_binary_base64(tok: str) -> bool:
+    """识别 <80 字符、无魔数头的原始二进制 Base64，同时排除常见 ID、路径与标识符误报。"""
+    if len(tok) < 16:
+        return False
+    has_pad = '=' in tok
+    if has_pad:
+        if len(tok) % 4 != 0:
+            return False
+    else:
+        if len(tok) % 4 == 1:
+            return False
+        if len(tok) % 4 != 0 and len(tok) < 22:
+            return False
+    core = tok.rstrip('=')
+    if not core:
+        return False
+    is_urlsafe = ('-' in core or '_' in core) and ('+' not in core and '/' not in core)
+    if is_urlsafe:
+        if not _URLSAFE_B64_RE.fullmatch(tok):
+            return False
+    elif not _STD_B64_RE.fullmatch(tok):
+        return False
+
+    # 全 'A'（全零字节）或全 '/'（全 0xff 字节）直接进入解码校验，跳过结构排除。
+    is_uniform_binary = len(set(core)) == 1 and core[0] in ('A', '/') and (has_pad or len(tok) >= 24)
+    if not is_uniform_binary:
+        if not has_pad and _HEX_LIKE_RE.fullmatch(tok):
+            return False
+        if not has_pad and _WORD_DIGIT_ID_RE.fullmatch(tok):
+            return False
+        if _CAMEL_IDENT_RE.fullmatch(tok):
+            return False
+        if not is_urlsafe and '/' in core and not has_pad and '+' not in core:
+            if all(_PATH_SEG_RE.fullmatch(seg) for seg in core.split('/')):
+                return False
+        if is_urlsafe and ('-' in core or '_' in core) and not has_pad:
+            if all(_PATH_SEG_RE.fullmatch(seg) or seg.isupper() for seg in re.split(r'[-_]', core)):
+                return False
+
+        has_upper = any('A' <= ch <= 'Z' for ch in core)
+        has_lower = any('a' <= ch <= 'z' for ch in core)
+        has_digit = any('0' <= ch <= '9' for ch in core)
+        has_sym = any(ch in '+/_-' for ch in core)
+        lower_run_chars = sum(len(m.group(0)) for m in _LOWER_RUN_RE.finditer(core))
+        if not has_sym and lower_run_chars / len(core) >= 0.40:
+            return False
+        if has_sym and not has_pad and lower_run_chars / len(core) >= 0.50:
+            return False
+
+        classes = sum((has_upper, has_lower, has_digit, has_sym))
+        transitions = sum(1 for prev, curr in zip(core, core[1:]) if _char_class(prev) != _char_class(curr))
+        if has_pad:
+            if not (has_sym or classes >= 3 or (classes >= 2 and transitions >= 4)):
+                return False
+        elif is_urlsafe:
+            if not (len(tok) >= 24 and has_upper and has_lower and has_digit and has_sym and transitions >= 6):
+                return False
+        elif len(tok) < 24:
+            if not (
+                (has_sym and classes >= 3 and transitions >= 3)
+                or (classes >= 3 and transitions >= 6)
+                or (has_upper and has_lower and transitions >= 5 and lower_run_chars == 0)
+            ):
+                return False
+        elif not ((has_sym and classes >= 2 and transitions >= 4) or (classes >= 3 and transitions >= 6)):
+            return False
+
+    padded = tok + ('=' * (-len(tok) % 4))
+    try:
+        if is_urlsafe:
+            raw = base64.b64decode(padded, altchars=b'-_', validate=True)
+        else:
+            raw = base64.b64decode(padded, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if not _is_binary_bytes(raw):
+        return False
+    if not has_pad and len(tok) < 24 and tok.isalpha():
+        ctrl_count = sum(1 for byte in raw if (byte < 0x20 and byte not in (0x09, 0x0a, 0x0d)) or byte == 0x7f)
+        if b'\x00' not in raw and ctrl_count / len(raw) < 0.5:
+            return False
+    return True
+
+
+def _replace_url_query_value(match: re.Match[str]) -> str:
+    prefix, value = match.group(1), match.group(2)
+    if len(value) >= 80 or _is_raw_binary_base64(value):
+        return f'{prefix}<已省略二进制内容>'
+    return match.group(0)
+
+
+def _replace_url_or_b64(match: re.Match[str]) -> str:
+    url = match.group('url')
+    if url is not None:
+        if '?' not in url:
+            return url
+        return _URL_QUERY_VAL_RE.sub(_replace_url_query_value, url)
+    tok = match.group('b64')
+    if len(tok) >= 80 or _is_raw_binary_base64(tok):
+        return '<已省略二进制内容>'
+    return tok
+
+
 def _replace_mime_base64(match: re.Match[str]) -> str:
     candidate = match.group(0)
     compact = _MIME_NEWLINE_RE.sub('', candidate)
@@ -232,7 +414,7 @@ def _redact_text_blobs(text: str) -> str:
     cleaned = _DATA_URL_BASE64_RE.sub('<已省略二进制内容>', text)
     cleaned = _MIME_BASE64_RE.sub(_replace_mime_base64, cleaned)
     cleaned = _SHORT_BINARY_BASE64_RE.sub('<已省略二进制内容>', cleaned)
-    return _BASE64_BLOB_RE.sub('<已省略二进制内容>', cleaned)
+    return _URL_OR_B64_TOKEN_RE.sub(_replace_url_or_b64, cleaned)
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -257,6 +439,8 @@ def _redact_json_value(value, *, _json_depth: int = 0):
             elif isinstance(key, str) and _is_reasoning_key(key):
                 redacted[key] = '<已省略思考内容>'
             elif isinstance(key, str) and _is_base64_key(key) and _should_redact_base64_field(item):
+                redacted[key] = '<已省略二进制内容>'
+            elif isinstance(key, str) and _is_binary_bytes_key(key) and _should_redact_binary_bytes_value(item):
                 redacted[key] = '<已省略二进制内容>'
             else:
                 redacted[key] = _redact_json_value(item, _json_depth=_json_depth)
@@ -294,6 +478,8 @@ def _summarize_arguments(raw_arguments: str) -> str:
         elif _is_reasoning_key(raw_key):
             value_text = '<已省略思考内容>'
         elif _is_base64_key(raw_key) and _should_redact_base64_field(value):
+            value_text = '<已省略二进制内容>'
+        elif _is_binary_bytes_key(raw_key) and _should_redact_binary_bytes_value(value):
             value_text = '<已省略二进制内容>'
         elif isinstance(value, str):
             value_text = _truncate_text(_sanitize_text(_redact_json_value(value)), _MAX_ARG_VALUE_LEN)
