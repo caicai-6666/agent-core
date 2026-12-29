@@ -148,6 +148,9 @@ def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
             'enable': config.working_enabled,
             'db_path': str(base_path / 'coding_memory.db'),
         },
+        'recall': {
+            'same_series_timeline_enabled': config.same_series_timeline_enabled,
+        },
     }
 
 

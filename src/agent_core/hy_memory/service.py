@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import time
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from ..core.native_messages import messages_from_exchanges
 from ..core.tool.runtime_context import current_tool_runtime
@@ -23,6 +25,9 @@ from .tools import (
     HY_MEMORY_TOOL_NAMES,
     HyMemoryStore,
     HyMemoryToolError,
+    MemoryCapsuleMember,
+    MemoryCapsuleRelatedItem,
+    MemoryEvolutionStep,
     MemoryListItem,
     MemoryListResult,
     MemoryMutationResult,
@@ -31,6 +36,7 @@ from .tools import (
     MemoryRecallResult,
     MemorySearchScope,
     MemoryTargetType,
+    MemoryTimelineEntry,
     MemoryWriteResult,
     WorkHistoryItem,
     WorkHistoryPage,
@@ -56,9 +62,32 @@ _TRIGGER_LABELS: dict[str, str] = {
     'reminder': '定时提醒',
 }
 
+# SDK 内部来源哨兵值不应被回落展示为业务分类名。
+_INTERNAL_SOURCE_SENTINELS: frozenset[str] = frozenset({
+    'default',
+    'episode_capsule',
+    'session_episode_rrf',
+    'agent_work_archive',
+    'user_profile',
+})
+_SDK_WHEN_LINE_RE = re.compile(
+    r'^When:\s*(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+UTC|Z|[+-]\d{2}:\d{2})?|Unknown)\s*$'
+)
+_SDK_WHEN_SUFFIX_RE = re.compile(
+    r'\nWhen:\s*(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+UTC|Z|[+-]\d{2}:\d{2})?|Unknown)\s*$'
+)
+_T = TypeVar('_T')
+
+
+def _first_present(*values: Any) -> Any:
+    for val in values:
+        if val is not None and val != '':
+            return val
+    return None
+
 
 def _parse_timestamp(value: Any) -> datetime | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
@@ -75,7 +104,312 @@ def _parse_timestamp(value: Any) -> datetime | None:
     return None
 
 
-def _extract_meta_category_and_tags(raw_meta: Any, fallback_source: Any = None) -> tuple[str, tuple[str, ...]]:
+def _parse_sdk_when_text(value: str) -> datetime | None:
+    raw = (value or '').strip()
+    if not raw or raw.casefold() == 'unknown':
+        return None
+    normalized = re.sub(r'\s+UTC$', '+00:00', raw)
+    return _parse_timestamp(normalized)
+
+
+def _sort_desc_by_time(items: Sequence[_T], time_getter: Callable[[_T], datetime | None]) -> tuple[_T, ...]:
+    indexed = list(enumerate(items))
+
+    def _sort_key(pair: tuple[int, _T]) -> tuple[int, float, int]:
+        idx, item = pair
+        dt = time_getter(item)
+        if dt is None:
+            return (1, 0.0, idx)
+        return (0, -dt.timestamp(), idx)
+
+    indexed.sort(key=_sort_key)
+    return tuple(item for _, item in indexed)
+
+
+def _extract_recall_score(entry: dict[str, Any]) -> float:
+    # `scene="all"` 下 SDK 会把 score 覆写为 RRF 排名分（≈0.016），必须优先取原始语义分 lane_score。
+    for key in ('lane_score', 'score', 'rrf_score'):
+        raw = entry.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            return max(0.0, val)
+    return 0.0
+
+
+def _extract_string_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return tuple(out)
+
+
+def _extract_confidence(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(val) and 0.0 <= val <= 1.0:
+        return val
+    return None
+
+
+def _extract_via(raw: Any) -> Literal['', 'fact_link', 'direct']:
+    text = str(raw or '').strip()
+    if text == 'fact_link':
+        return 'fact_link'
+    if text == 'direct':
+        return 'direct'
+    return ''
+
+
+def _strip_sdk_plain_wrapper(text: str) -> str:
+    raw = (text or '').strip()
+    if not raw.startswith('Memory:'):
+        return raw
+    match = _SDK_WHEN_SUFFIX_RE.search(raw)
+    if match is None:
+        return raw
+    inner = raw[len('Memory:'):match.start()].strip()
+    return inner if inner else raw
+
+
+def _extract_episode_header_content(text: str) -> str:
+    raw = (text or '').strip()
+    if raw.startswith('Episode:'):
+        head = raw.split('\nMatched memories:', 1)[0]
+        match = _SDK_WHEN_SUFFIX_RE.search(head)
+        if match is not None:
+            head = head[:match.start()]
+        return head[len('Episode:'):].strip()
+    if raw.startswith('Episode context:'):
+        head = raw.split('\nTimeline:', 1)[0].split('\nMemories:', 1)[0]
+        return head[len('Episode context:'):].strip()
+    return _strip_sdk_plain_wrapper(raw)
+
+
+def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
+    """解析 `hy-memory` `same_series_timeline` 生成的 `Memory timeline:` 文本块并按由新至旧排序。"""
+    raw = (text or '').strip()
+    if not raw.startswith('Memory timeline:'):
+        return ()
+    lines = raw.splitlines()
+    if len(lines) < 2:
+        return ()
+
+    entries: list[MemoryTimelineEntry] = []
+    idx = 1
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+        if line.startswith('- Memory:'):
+            body_lines = [line[len('- Memory:'):].lstrip()]
+            idx += 1
+            when_dt: datetime | None = None
+            found_when = False
+            while idx < total:
+                cur = lines[idx]
+                if cur.startswith('  ') and _SDK_WHEN_LINE_RE.match(cur[2:]):
+                    when_dt = _parse_sdk_when_text(cur[2:].split(':', 1)[1])
+                    found_when = True
+                    idx += 1
+                    break
+                if cur.startswith('- Memory:') or cur.startswith('- Current:'):
+                    break
+                if cur.startswith('  '):
+                    body_lines.append(cur[2:])
+                else:
+                    return ()
+                idx += 1
+            content = '\n'.join(body_lines).strip()
+            if not found_when or not content:
+                return ()
+            entries.append(MemoryTimelineEntry(content=content, memory_at=when_dt))
+            continue
+
+        if line.startswith('- Current:'):
+            cur_lines = [line[len('- Current:'):].lstrip()]
+            idx += 1
+            cur_when: datetime | None = None
+            found_when = False
+            while idx < total:
+                cur = lines[idx]
+                if cur.startswith('  ') and _SDK_WHEN_LINE_RE.match(cur[2:]):
+                    cur_when = _parse_sdk_when_text(cur[2:].split(':', 1)[1])
+                    found_when = True
+                    idx += 1
+                    break
+                if cur.startswith('- Memory:') or cur.startswith('- Current:'):
+                    break
+                if cur.startswith('  '):
+                    cur_lines.append(cur[2:])
+                else:
+                    return ()
+                idx += 1
+            cur_content = '\n'.join(cur_lines).strip()
+            if not found_when or not cur_content:
+                return ()
+            history_steps: list[MemoryEvolutionStep] = []
+            if idx < total and lines[idx].strip() == 'History:' and lines[idx].startswith('  '):
+                idx += 1
+                while idx < total:
+                    h_line = lines[idx]
+                    if not h_line.strip():
+                        idx += 1
+                        continue
+                    if h_line.startswith('  - '):
+                        h_body = [h_line[4:]]
+                        idx += 1
+                        h_when: datetime | None = None
+                        h_found_when = False
+                        while idx < total:
+                            sub = lines[idx]
+                            if sub.startswith('    ') and _SDK_WHEN_LINE_RE.match(sub[4:]):
+                                h_when = _parse_sdk_when_text(sub[4:].split(':', 1)[1])
+                                h_found_when = True
+                                idx += 1
+                                break
+                            if sub.startswith('  - ') or sub.startswith('- Memory:') or sub.startswith('- Current:'):
+                                break
+                            if sub.startswith('    '):
+                                h_body.append(sub[4:])
+                            else:
+                                return ()
+                            idx += 1
+                        h_text = '\n'.join(h_body).strip()
+                        if not h_found_when or not h_text:
+                            return ()
+                        history_steps.append(MemoryEvolutionStep(content=h_text, memory_at=h_when))
+                        continue
+                    if h_line.startswith('- Memory:') or h_line.startswith('- Current:'):
+                        break
+                    return ()
+            sorted_history = _sort_desc_by_time(history_steps, lambda s: s.memory_at or s.created_at)
+            chain = (
+                MemoryEvolutionStep(content=cur_content, memory_at=cur_when),
+                *sorted_history,
+            )
+            entries.append(MemoryTimelineEntry(content=cur_content, memory_at=cur_when, evolution_chain=chain))
+            continue
+
+        return ()
+
+    if not entries:
+        return ()
+    return _sort_desc_by_time(entries, lambda e: e.memory_at or e.created_at)
+
+
+def _parse_evolution_chain(raw_chain: Any) -> tuple[MemoryEvolutionStep, ...]:
+    if not isinstance(raw_chain, list):
+        return ()
+    steps: list[MemoryEvolutionStep] = []
+    for raw_step in raw_chain:
+        if not isinstance(raw_step, dict):
+            continue
+        content = str(raw_step.get('content') or '').strip()
+        if not content:
+            continue
+        steps.append(
+            MemoryEvolutionStep(
+                content=content,
+                memory_at=_parse_timestamp(raw_step.get('memory_at')),
+                created_at=_parse_timestamp(_first_present(raw_step.get('gmt_created'), raw_step.get('created_at'))),
+                speculate=str(raw_step.get('speculate') or '').strip(),
+                layer=str(raw_step.get('layer') or '').strip(),
+            )
+        )
+    if len(steps) <= 1:
+        return tuple(steps)
+    # 索引 0 固定为当前有效版本，历史版本按发生时间（缺失回落入库时间）由新至旧排列。
+    head = steps[0]
+    sorted_history = _sort_desc_by_time(steps[1:], lambda s: s.memory_at or s.created_at)
+    return (head, *sorted_history)
+
+
+def _parse_capsule_memories(raw_members: Any) -> tuple[MemoryCapsuleMember, ...]:
+    if not isinstance(raw_members, list):
+        return ()
+    members: list[MemoryCapsuleMember] = []
+    for raw in raw_members:
+        if not isinstance(raw, dict):
+            continue
+        chain = _parse_evolution_chain(raw.get('evolution_chain'))
+        raw_content = _strip_sdk_plain_wrapper(str(raw.get('content') or ''))
+        content = chain[0].content if chain else raw_content
+        if not content:
+            continue
+        related_items: list[MemoryCapsuleRelatedItem] = []
+        for rel in raw.get('related_memories') or []:
+            if not isinstance(rel, dict):
+                continue
+            rel_chain = _parse_evolution_chain(rel.get('evolution_chain'))
+            rel_raw_content = _strip_sdk_plain_wrapper(str(rel.get('content') or ''))
+            rel_content = rel_chain[0].content if rel_chain else rel_raw_content
+            if not rel_content:
+                continue
+            rel_memory_at = _parse_timestamp(rel.get('memory_at')) or (rel_chain[0].memory_at if rel_chain else None)
+            related_items.append(
+                MemoryCapsuleRelatedItem(
+                    memory_id=_extract_memory_id(rel),
+                    content=rel_content,
+                    memory_at=rel_memory_at,
+                    created_at=_parse_timestamp(_first_present(rel.get('gmt_created'), rel.get('created_at'))),
+                    evolution_chain=rel_chain,
+                )
+            )
+        member_memory_at = _parse_timestamp(raw.get('memory_at')) or (chain[0].memory_at if chain else None)
+        members.append(
+            MemoryCapsuleMember(
+                memory_id=_extract_memory_id(raw),
+                content=content,
+                memory_at=member_memory_at,
+                created_at=_parse_timestamp(_first_present(raw.get('gmt_created'), raw.get('created_at'))),
+                evolution_chain=chain,
+                related_memories=_sort_desc_by_time(related_items, lambda r: r.memory_at or r.created_at),
+            )
+        )
+    return _sort_desc_by_time(members, lambda m: m.memory_at or m.created_at)
+
+
+def _extract_item_content(
+    entry: dict[str, Any],
+    *,
+    is_working_experience: bool,
+    is_working_fact: bool,
+) -> str:
+    if is_working_experience:
+        existing = str(entry.get('content') or '').strip()
+        if existing:
+            return existing
+        task = str(entry.get('task') or '').strip()
+        solution = str(entry.get('solution') or '').strip()
+        return '\n'.join(part for part in (task, solution) if part)
+    if is_working_fact:
+        statement = str(entry.get('statement') or '').strip()
+        return statement if statement else str(entry.get('content') or '').strip()
+    return str(entry.get('content') or '')
+
+
+def _extract_meta_category_and_tags(
+    raw_meta: Any,
+    fallback_source: Any = None,
+    raw_tags: Any = None,
+) -> tuple[str, tuple[str, ...]]:
     entries: list[dict[str, Any]] = []
     if isinstance(raw_meta, dict):
         entries = [raw_meta]
@@ -89,16 +423,22 @@ def _extract_meta_category_and_tags(raw_meta: Any, fallback_source: Any = None) 
         cat = entry.get('category')
         if isinstance(cat, str) and cat.strip():
             category = cat.strip()
-        raw_tags = entry.get('tags')
-        if isinstance(raw_tags, (list, tuple)):
-            for tag in raw_tags:
+        raw_meta_tags = entry.get('tags')
+        if isinstance(raw_meta_tags, (list, tuple)):
+            for tag in raw_meta_tags:
                 text = str(tag).strip()
                 if text and text not in seen_tags:
                     seen_tags.add(text)
                     tags.append(text)
+    if isinstance(raw_tags, (list, tuple)):
+        for tag in raw_tags:
+            text = str(tag).strip()
+            if text and text not in seen_tags:
+                seen_tags.add(text)
+                tags.append(text)
     if not category and isinstance(fallback_source, str) and fallback_source.strip():
         src = fallback_source.strip()
-        if src != 'default':
+        if src not in _INTERNAL_SOURCE_SENTINELS:
             category = src
     return category, tuple(tags)
 
@@ -578,7 +918,22 @@ class HyMemoryService(HyMemoryStore):
                 ch = self._infer_all_recall_channel(entry)
                 items.append(self._to_recall_item(entry, channel=ch))
 
-        return MemoryRecallResult(query=cleaned_query, scope=scope, items=tuple(items))
+        degraded_channels: list[Literal['cognition', 'experience']] = []
+        if scene == 'all':
+            errors = raw.get('errors') if isinstance(raw.get('errors'), dict) else {}
+            chat_err = errors.get('chat')
+            if isinstance(chat_err, str) and chat_err.strip() and not chat_err.strip().startswith('disabled:'):
+                degraded_channels.append('cognition')
+            working_err = errors.get('working')
+            if isinstance(working_err, str) and working_err.strip() and not working_err.strip().startswith('disabled:'):
+                degraded_channels.append('experience')
+
+        return MemoryRecallResult(
+            query=cleaned_query,
+            scope=scope,
+            items=tuple(items),
+            degraded_channels=tuple(degraded_channels),
+        )
 
     def _infer_all_recall_channel(
         self, entry: dict[str, Any]
@@ -602,21 +957,99 @@ class HyMemoryService(HyMemoryStore):
         *,
         channel: Literal['schema', 'normal', 'proactive', 'working_experience', 'working_fact', 'mixed'],
     ) -> MemoryRecallItem:
-        category, tags = _extract_meta_category_and_tags(entry.get('meta'), entry.get('source'))
-        score_raw = entry.get('score')
-        if score_raw is None:
-            score_raw = entry.get('lane_score')
-        if score_raw is None:
-            score_raw = entry.get('rrf_score')
-        created_at = _parse_timestamp(entry.get('created_at') or entry.get('gmt_created') or entry.get('updated_at'))
+        category, tags = _extract_meta_category_and_tags(
+            entry.get('meta'),
+            entry.get('source'),
+            raw_tags=entry.get('tags'),
+        )
+        score = _extract_recall_score(entry)
+        created_at = _parse_timestamp(
+            _first_present(entry.get('created_at'), entry.get('gmt_created'), entry.get('updated_at'))
+        )
+        memory_at = _parse_timestamp(entry.get('memory_at'))
+        is_working_experience = channel == 'working_experience'
+        is_working_fact = channel == 'working_fact'
+        is_working = is_working_experience or is_working_fact
+        raw_content = str(entry.get('content') or '')
+
+        evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
+        capsule_memories: tuple[MemoryCapsuleMember, ...] = ()
+        timeline_entries: tuple[MemoryTimelineEntry, ...] = ()
+        subject = ''
+        details = ''
+        fact_chain_summary = ''
+        task = ''
+        solution = ''
+        boundary_envs = ''
+        via: Literal['', 'fact_link', 'direct'] = ''
+        confidence: float | None = None
+        source_fact_ids: tuple[str, ...] = ()
+        files: tuple[str, ...] = ()
+
+        if is_working:
+            content = _extract_item_content(
+                entry,
+                is_working_experience=is_working_experience,
+                is_working_fact=is_working_fact,
+            )
+            files = _extract_string_tuple(entry.get('files'))
+            if is_working_fact:
+                subject = str(entry.get('subject') or '').strip()
+                details = str(entry.get('details') or '').strip()
+                fact_chain_summary = str(entry.get('fact_chain_summary') or '').strip()
+            else:
+                task = str(entry.get('task') or '').strip()
+                solution = str(entry.get('solution') or '').strip()
+                boundary_envs = str(entry.get('boundary_envs') or '').strip()
+                via = _extract_via(entry.get('via'))
+                confidence = _extract_confidence(entry.get('confidence'))
+                source_fact_ids = _extract_string_tuple(entry.get('source_fact_ids'))
+        else:
+            evolution_chain = _parse_evolution_chain(entry.get('evolution_chain'))
+            capsule_memories = _parse_capsule_memories(entry.get('capsule_memories'))
+            if not capsule_memories and raw_content.lstrip().startswith('Memory timeline:'):
+                timeline_entries = _parse_sdk_timeline_content(raw_content)
+
+            if capsule_memories:
+                content = _extract_episode_header_content(raw_content)
+            elif timeline_entries:
+                content = timeline_entries[0].content
+            elif evolution_chain:
+                content = evolution_chain[0].content
+            else:
+                content = _strip_sdk_plain_wrapper(raw_content)
+
+            if memory_at is None:
+                if evolution_chain and evolution_chain[0].memory_at is not None:
+                    memory_at = evolution_chain[0].memory_at
+                elif timeline_entries and timeline_entries[0].memory_at is not None:
+                    memory_at = timeline_entries[0].memory_at
+
         return MemoryRecallItem(
             memory_id=_extract_memory_id(entry),
             channel=channel,
-            score=max(0.0, float(score_raw or 0.0)),
-            content=str(entry.get('content') or ''),
+            score=score,
+            content=content,
             category=category,
             tags=tags,
             created_at=created_at,
+            memory_at=memory_at,
+            layer=str(entry.get('layer') or '').strip(),
+            owner=str(entry.get('owner') or '').strip(),
+            speculate=str(entry.get('speculate') or '').strip(),
+            evolution_chain=evolution_chain,
+            capsule_memories=capsule_memories,
+            timeline_entries=timeline_entries,
+            subject=subject,
+            details=details,
+            fact_chain_summary=fact_chain_summary,
+            task=task,
+            solution=solution,
+            boundary_envs=boundary_envs,
+            via=via,
+            confidence=confidence,
+            source_fact_ids=source_fact_ids,
+            files=files,
         )
 
     async def list_memories(
@@ -667,19 +1100,35 @@ class HyMemoryService(HyMemoryStore):
         items: list[MemoryListItem] = []
         for entry in entries:
             kind_raw = str(entry.get('kind') or entry.get('scene') or '')
-            if kind_raw in ('experience', 'working'):
-                kind: Literal['cognition', 'working_experience', 'working_fact'] = 'working_experience'
-            elif kind_raw == 'fact':
-                kind = 'working_fact'
+            if kind_raw == 'fact':
+                kind: Literal['cognition', 'working_experience', 'working_fact'] = 'working_fact'
+            elif scene == 'working' or kind_raw in ('experience', 'working'):
+                kind = 'working_experience'
             else:
                 kind = 'cognition'
-            cat, tags = _extract_meta_category_and_tags(entry.get('meta'), entry.get('source'))
-            updated = _parse_timestamp(entry.get('updated_at') or entry.get('gmt_modified') or entry.get('created_at') or entry.get('gmt_created'))
+            cat, tags = _extract_meta_category_and_tags(
+                entry.get('meta'),
+                entry.get('source'),
+                raw_tags=entry.get('tags'),
+            )
+            updated = _parse_timestamp(
+                _first_present(
+                    entry.get('updated_at'),
+                    entry.get('gmt_modified'),
+                    entry.get('created_at'),
+                    entry.get('gmt_created'),
+                )
+            )
+            content = _extract_item_content(
+                entry,
+                is_working_experience=(kind == 'working_experience'),
+                is_working_fact=(kind == 'working_fact'),
+            )
             items.append(
                 MemoryListItem(
                     memory_id=_extract_memory_id(entry),
                     kind=kind,
-                    content=str(entry.get('content') or ''),
+                    content=content,
                     category=cat,
                     tags=tags,
                     updated_at=updated,

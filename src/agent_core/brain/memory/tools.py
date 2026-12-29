@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from ...core.tool import RegisteredTool
 from ...hy_memory.tools import (
+    HY_MEMORY_RECALL_RESULT_GUIDE,
     HY_MEMORY_TOOL_NAMES,
     ArchiveWorkingMemoryArguments,
     DeleteMemoryArguments,
@@ -86,12 +87,14 @@ BRAIN_MEMORY_PROFILE = MemoryToolProfile(
     save_category_description=_BRAIN_SAVE_CATEGORY_DESC,
     tool_descriptions={
         'read_memory_overview': (
-            '查看应用大脑的长期认知全局画像与各记忆库规模统计（零模型开销）。'
-            '在需要快速了解过往沉淀全貌、查看后台最新归纳总结时优先调用。'
+            '查看应用大脑的长期认知全局画像与各记忆库规模统计（包含长期认知、可复用操作经验与关联过程事实条数，'
+            '以及全局认知画像与归纳目录）。在需要快速了解过往沉淀全貌时优先调用。'
         ),
         'recall_memory': (
-            '按自然语言问题从长期记忆中检索相关历史认知、高层规律、开发者偏好及可复用操作经验。'
-            '默认 `scope="all"` 同时融合两条沉淀路径的结果；也可按需限定仅查长期认知（`cognition`）或操作经验（`experience`）。'
+            '按自然语言问题从长期大脑记忆中检索相关历史认知、高层规律、开发者偏好及历史工作记忆。'
+            '默认 `scope="all"` 同时融合长期认知与历史工作记忆；'
+            '也可限定仅查长期认知（`cognition`）或历史工作记忆（`experience`）。'
+            + HY_MEMORY_RECALL_RESULT_GUIDE
         ),
         'save_memory': (
             '主动将值得跨周/跨月长期记住的认知结论、开发者指示与偏好、企业组织背景或进化效果观察存入主 Agent 长期大脑记忆。'
@@ -103,8 +106,8 @@ BRAIN_MEMORY_PROFILE = MemoryToolProfile(
         ),
         'archive_working_memory': (
             '根据你选定的一组工作轮次句柄 `run_ids`（可选设 `include_current_turn=true` 纳入本轮自身），'
-            '由系统在后台自动还原这些轮次的完整工具调用与观测轨迹并提炼为“可复用操作经验”（如何组合工具排查与解决问题的套路）。'
-            '适合沉淀跨轮完成的复杂排查/治理过程；无需手动复述工具 JSON。'
+            '自动还原这些轮次的完整工具调用与观测轨迹，提炼沉淀为「可复用操作经验」（含适用场景、适用前提与操作解法）'
+            '及「历史工作事实」（含对象、客观结论与原文细节）。适合沉淀跨轮完成的复杂排查/治理过程，无需手动复述过程。'
         ),
     },
 )

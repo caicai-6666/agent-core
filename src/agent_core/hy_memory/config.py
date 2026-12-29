@@ -59,6 +59,11 @@ class HyMemoryConfig(BaseModel):
     language: StrictStr = Field(default='zh-Hans', min_length=2, max_length=16, description='抽取与归纳提示词语言码。')
     collection_name: StrictStr = Field(default='agent_memories', min_length=1, max_length=64, description='向量主集合名。')
     working_enabled: bool = Field(default=True, strict=True, description='是否启用生产力工作史记忆通道。')
+    same_series_timeline_enabled: bool = Field(
+        default=False,
+        strict=True,
+        description='是否在语义召回时合并同系列记忆为时间线（映射至 hy-memory recall.same_series_timeline_enabled）。',
+    )
 
     llm_base_url: str | None = Field(default=None, description='记忆专用对话模型服务根地址。')
     llm_model: str | None = Field(default=None, description='记忆专用对话模型名称。')

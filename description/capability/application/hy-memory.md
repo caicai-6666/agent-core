@@ -115,6 +115,7 @@ agent = await runtime.create(
 
 - **向量维度发送开关**：`embedding_send_dimensions=False`（默认）时，`embedder.embedding_dims` 置为 `0`（不向 `/v1/embeddings` 发送 `dimensions`），同时 `vector_store.embedding_dims` 保持为真实维度（如 `qwen3-vl-embedding` 原生 `2560`）；仅在明确启用 MRL 降维时设为 `True`。
 - **校验脱敏**：`HyMemoryConfig` 开启 `hide_input_in_errors=True`，校验失败的 `str`/`repr(ValidationError)` 不回显明文凭据或服务地址。
+- **同系列时间线开关**：`same_series_timeline_enabled: bool = False`（默认关闭，透传至 `hy-memory` 的 `recall.same_series_timeline_enabled`）。开启后，SDK 在召回阶段会将同系列候选合并为时间线块，再由 `HyMemoryService` 与渲染钩子按「由新至旧」结构化呈现。
 
 ```python
 from agent_core import load_entrance_pass_file
@@ -137,6 +138,19 @@ engine = HyMemoryEngine(
     )
 )
 ```
+
+---
+
+## 语义召回结构化提取与面向模型渲染
+
+`recall_memory` 在程序侧保留扩展后的结构化 DTO（`MemoryRecallResult` / `MemoryRecallItem`，含 `MemoryEvolutionStep`、`MemoryCapsuleMember`、`MemoryCapsuleRelatedItem` 与 `MemoryTimelineEntry` 子模型），在模型可见正文侧由独立 `FeedbackOnlyHook` 渲染为中文 Markdown，并严格剥离工程元信息（如 `request_id`、`elapsed_ms`、`retrieval_source`、`lane_rank`、RRF 原始分、`user_id`/`workspace_id`、`extraction_source` 等）：
+
+- **演变链与时间线排序**：带 `evolution_chain` 的认知记忆将当前有效版本置顶，历史版本严格按「由新至旧」排列（最多展示最近 5 条历史版本，超限标注已略条数）；`timeline_entries`（同系列时间线，最多展示 8 条）与 `capsule_memories`（会话事件胶囊，兼容渲染，最多展示 6 条）同样按「由新至旧」呈现。
+- **去壳与时间语义**：自动剥除普通记忆与演变链外层的 SDK 英文预包装（`Memory:` / `When: ... UTC`），并统一按北京时间（精确到分钟）展示；事件发生时间（`memory_at`）优先并标注「发生于」，缺失时回落入库时间并标注「记录于」。
+- **事实与推断隔离**：`owner` 独立展示（如 `归属：用户`）；`speculate` 不混入正文，单独以「推断备注（系统推测，非明确原话）」标出；`layer` 仅映射为中文语义标签，并自动与通道标题去重。
+- **工作记忆与 `scope="experience"` 兼容**：自动从 `statement`（工作事实）和 `task`/`solution`（工作经验）提取正文（同步修复 `list_memories(scope="experience")` 在缺少 `content` 键时正文为空的问题）；工作事实展示 `对象`、`演变摘要` 与长度受限的 `原文细节`（超 1200 字截断并提示原文长度）；工作经验展示 `有事实背书`（`via="fact_link"`）、`置信度`、`适用场景`、`适用前提`、`推荐解法`、`依据事实` 与 `涉及文件`。
+- **真实相关度与局部降级**：`scene="all"` 融合召回优先读取原始语义分 `lane_score`（避免 RRF 排名分 ≈ `0.016` 误导模型）；当 `chat` 或 `working` 通道出现非 `disabled:` 局部失败时，通过 `degraded_channels` 在反馈末尾追加中性降级提示。
+- **工具描述语义对齐**：`recall_memory`（通过共享常量 `HY_MEMORY_RECALL_RESULT_GUIDE`）及全套记忆工具描述已统一向模型阐明各通道类型与渲染特性（`当前有效` / `演变历程`、`同系列时间线` / `会话事件胶囊`、`归属`、`推断备注`、`适用前提`、`原文细节`、`有事实背书`、北京时间 `发生于` / `记录于` 与局部降级提示）的业务含义，不含工程元信息；`BRAIN_MEMORY_PROFILE` 复用同一语义说明以避免覆写遮蔽。
 
 ---
 

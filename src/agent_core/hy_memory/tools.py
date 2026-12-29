@@ -89,6 +89,29 @@ _CHANNEL_LABELS: dict[str, str] = {
     'working_fact': '历史工作事实',
     'mixed': '综合召回',
 }
+_LAYER_LABELS: dict[str, str] = {
+    'l2_fact': '原子事实',
+    'l3_summary': '会话摘要',
+    'l4_identity': '身份画像',
+    'l5_knowledge': '知识结论',
+    'l6_schema': '高层规律',
+    'l7_intention': '待跟进意图',
+}
+_OWNER_LABELS: dict[str, str] = {
+    'user': '用户',
+    'assistant': '助手',
+}
+_DEGRADED_CHANNEL_LABELS: dict[str, str] = {
+    'cognition': '长期认知',
+    'experience': '历史工作经验',
+}
+
+_MAX_EVOLUTION_HISTORY_DISPLAY = 5
+_MAX_CAPSULE_MEMBERS_DISPLAY = 6
+_MAX_TIMELINE_ENTRIES_DISPLAY = 8
+_MAX_FACT_DETAILS_CHARS = 1200
+_MAX_FILES_DISPLAY = 8
+_MAX_SOURCE_FACT_IDS_DISPLAY = 6
 
 
 def _format_beijing_minute(dt: datetime) -> str:
@@ -108,34 +131,55 @@ _DEFAULT_SAVE_CATEGORY_DESC = (
     '记忆分类：`preference`（偏好与习惯）、`fact`（长期事实与背景）、'
     '`decision`（重要结论与决策）、`insight`（经验与洞察，默认）、`other`（其他长期记忆）。'
 )
+HY_MEMORY_RECALL_RESULT_GUIDE: str = (
+    '\n返回结果按记忆类型分组展示：\n'
+    '- **高层归纳规律**：跨多次互动总结出的高层次稳定规律或行为模式。\n'
+    '- **长期认知**：沉淀的偏好、背景事实、重要结论与身份特征（括号内如「原子事实」「会话摘要」「身份画像」「知识结论」标示其抽象层级）。\n'
+    '- **待关注线索**：过往提及、后续仍需留意的意图或跟进事项。\n'
+    '- **可复用操作经验**：从过往业务工具执行与排查过程中提炼的操作套路，包含「适用场景」「适用前提」「推荐解法」及可选「有事实背书」「依据事实」「置信度」；复用前务必核对「适用前提」是否与当前环境条件一致。\n'
+    '- **历史工作事实**：过往执行工具时观测到的客观事实与精确记录，包含「对象」（区分不同服务/文件）、「当前事实」「演变摘要」（历次变化概括）与「原文细节」（保留精确参数、配置或报错原文）。\n'
+    '阅读结果时请遵循以下含义：\n'
+    '- **当前有效 / 演变历程（由新至旧）**：该记忆发生过变迁，必须以「当前有效」为最新现状；「演变历程」中的早期记录均已被取代，仅用于理解来龙去脉，切勿当作当前规则或事实。\n'
+    '- **同系列时间线 / 会话事件胶囊**：按由新至旧聚合同一主题或同一会话的多条关联进展（成员可能附带「此前版本」或「关联记忆」）。\n'
+    '- **归属**：标明记忆所属主体（如用户、助手或特定人物），避免张冠李戴。\n'
+    '- **推断备注**：系统结合上下文做的辅助推测而非明确原话，引用时须与明确事实区分。\n'
+    '- **时间、相关度与 `memory_id`**：时间均为北京时间（「发生于」指事件原始时间，「记录于」指入库时间）；「相关度」反映与检索词的语义贴合程度；`memory_id` 可直接用于后续更新或删除。若末尾提示某通道暂不可用，表示该通道结果可能缺失，请勿据此断定没有记忆。'
+)
+
 _DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
     'read_memory_overview': (
-        '查看长期记忆的全局认知画像与各记忆库规模统计（零模型开销）。'
-        '在需要快速了解过往沉淀全貌、查看后台最新归纳总结时优先调用。'
+        '查看长期记忆的全局认知画像与各记忆库规模统计（包含长期认知、可复用操作经验与关联过程事实条数，'
+        '以及全局认知画像与归纳目录）。在需要快速了解过往沉淀全貌时优先调用。'
     ),
     'recall_memory': (
-        '按自然语言问题从长期记忆中检索相关历史认知、偏好、背景事实及可复用操作经验。'
-        '默认 `scope="all"` 同时融合两条沉淀路径的结果；也可按需限定仅查长期认知（`cognition`）或操作经验（`experience`）。'
+        '按自然语言问题从长期记忆中检索相关内容。'
+        '默认 `scope="all"` 同时融合长期认知与历史工作记忆；'
+        '也可限定仅查长期认知（`cognition`）或历史工作记忆（`experience`）。'
+        + HY_MEMORY_RECALL_RESULT_GUIDE
     ),
     'list_memories': (
-        '按更新时间倒序分页盘点已有长期记忆条目，获取每条的 `memory_id`、类别与正文摘要，'
-        '用于全面盘点库存、发现重复或准备更新/删除过时记忆。'
+        '按更新时间倒序分页盘点已有记忆条目，返回每条的 `memory_id`、类型（「长期认知」「可复用经验」或「工作事实」）、'
+        '更新时间、分类标签与正文，用于全面盘点库存、发现重复或定位待修改/删除的过时条目。'
     ),
     'save_memory': (
-        '主动将值得跨会话长期留存的用户偏好、核心事实、重要决策或总结洞察存入长期记忆，'
-        '系统会自动与旧记忆做冲突消解与合并。'
+        '主动将值得跨会话长期留存的用户偏好、核心事实、重要决策或总结洞察存入「长期认知」记忆。'
+        '若与已有记忆存在更新或冲突，系统会自动消解并在保留历史演变链的前提下更新为最新状态，无需手动先删后写。'
     ),
     'update_memory': (
-        '当既有某条长期认知或操作经验因后续实践发现有偏差或被新规则替代时，按 `memory_id` 原地修改其正文内容。'
+        '当既有某条「长期认知」、「可复用操作经验」或「历史工作事实」因后续实践发现偏差或被新规则替代时，'
+        '按 `memory_id` 原地修改其正文内容。'
     ),
-    'delete_memory': '按 `memory_id` 主动遗忘并删除错误、重复或已彻底失效的长期记忆或工作经验。',
+    'delete_memory': (
+        '按 `memory_id` 主动遗忘并删除错误、重复或已彻底失效的「长期认知」、「可复用操作经验」或「历史工作事实」。'
+    ),
     'list_work_history': (
-        '浏览近期已完成且包含业务工具调用的工作轮次清单（含 `run_id`、时间、任务摘要、调用过的业务工具及是否已归档状态），'
-        '便于后续按需挑选一组关联轮次整理沉淀为可复用操作经验。'
+        '浏览近期已完成且包含业务工具调用的工作轮次清单（含 `run_id`、完成时间、任务摘要、调用过的业务工具及是否已归档状态），'
+        '便于按需挑选关联轮次整理沉淀为「可复用操作经验」与「历史工作事实」。'
     ),
     'archive_working_memory': (
-        '根据选定的一组工作轮次句柄 `run_ids`，由系统在后台自动还原这些轮次的完整工具调用与观测轨迹，'
-        '提炼为“可复用操作经验”（如何组合工具排查与解决问题的套路），无需手动复述工具 JSON。'
+        '根据选定的一组历史工作轮次句柄 `run_ids`，自动还原这些轮次的完整工具调用与观测轨迹，'
+        '提炼沉淀为「可复用操作经验」（含适用场景、适用前提与操作解法）及「历史工作事实」（含对象、客观结论与原文细节），'
+        '无需手动复述过程。'
     ),
 }
 
@@ -209,6 +253,54 @@ class MemoryOverviewResult(BaseModel):
     last_induction_at: AwareDatetime | None = None
 
 
+class MemoryEvolutionStep(BaseModel):
+    """记忆演变链中的单个版本节点（索引 0 为当前有效版本，其余按由新至旧排列）。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    content: StrictStr
+    memory_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+    speculate: str = ''
+    layer: str = ''
+
+
+class MemoryCapsuleRelatedItem(BaseModel):
+    """会话事件胶囊成员附带的关联记忆摘要。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    memory_id: str = ''
+    content: StrictStr
+    memory_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+    evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
+
+
+class MemoryCapsuleMember(BaseModel):
+    """会话事件胶囊中的单条成员记忆。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    memory_id: str = ''
+    content: StrictStr
+    memory_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+    evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
+    related_memories: tuple[MemoryCapsuleRelatedItem, ...] = ()
+
+
+class MemoryTimelineEntry(BaseModel):
+    """同系列时间线聚合块中的单条记忆节点（按由新至旧排列）。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    content: StrictStr
+    memory_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+    evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
+
+
 class MemoryRecallItem(BaseModel):
     """单条语义召回记忆条目。"""
 
@@ -221,6 +313,23 @@ class MemoryRecallItem(BaseModel):
     category: str = ''
     tags: tuple[StrictStr, ...] = ()
     created_at: AwareDatetime | None = None
+    memory_at: AwareDatetime | None = None
+    layer: str = ''
+    owner: str = ''
+    speculate: str = ''
+    evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
+    capsule_memories: tuple[MemoryCapsuleMember, ...] = ()
+    timeline_entries: tuple[MemoryTimelineEntry, ...] = ()
+    subject: str = ''
+    details: str = ''
+    fact_chain_summary: str = ''
+    task: str = ''
+    solution: str = ''
+    boundary_envs: str = ''
+    via: Literal['', 'fact_link', 'direct'] = ''
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    source_fact_ids: tuple[StrictStr, ...] = ()
+    files: tuple[StrictStr, ...] = ()
 
 
 class MemoryRecallResult(BaseModel):
@@ -231,6 +340,7 @@ class MemoryRecallResult(BaseModel):
     query: StrictStr
     scope: MemorySearchScope
     items: tuple[MemoryRecallItem, ...] = ()
+    degraded_channels: tuple[Literal['cognition', 'experience'], ...] = ()
 
 
 class MemoryListItem(BaseModel):
@@ -394,13 +504,13 @@ class RecallMemoryArguments(BaseModel):
     )
     scope: MemorySearchScope = Field(
         default='all',
-        description='检索范围：`all`（默认，同时召回长期认知与历史工作经验）、`cognition`（仅长期认知与高层规律）、`experience`（仅过往操作经验与工作事实）。',
+        description='检索范围：`all`（默认，同时检索长期认知与历史工作记忆）、`cognition`（仅查高层归纳规律、长期认知与待关注线索）、`experience`（仅查历史工作事实与可复用操作经验）。',
     )
     limit: StrictInt = Field(
         default=8,
         ge=1,
         le=20,
-        description='每个记忆维度最多返回多少条，范围 1~20，默认 8。',
+        description='检索结果条数上限（`all` 为融合后总条数上限，`cognition`/`experience` 为单通道上限），范围 1~20，默认 8。',
     )
     since_days: StrictInt | None = Field(
         default=None,
@@ -417,7 +527,7 @@ class ListMemoriesArguments(BaseModel):
 
     scope: MemorySearchScope = Field(
         default='all',
-        description='目录范围：`all`（全部记忆，默认）、`cognition`（仅长期认知）、`experience`（仅历史工作经验）。',
+        description='目录范围：`all`（默认，全部记忆）、`cognition`（仅长期认知）、`experience`（仅可复用操作经验）。',
     )
     limit: StrictInt = Field(
         default=15,
@@ -471,7 +581,7 @@ class UpdateMemoryArguments(BaseModel):
     )
     memory_type: MemoryTargetType = Field(
         default='auto',
-        description='记忆所属类型：`auto`（默认自动识别）、`cognition`（长期认知）、`working_experience`（工作操作经验）、`working_fact`（工作过程事实）。',
+        description='记忆所属类型：`auto`（默认自动识别）、`cognition`（长期认知）、`working_experience`（可复用操作经验）、`working_fact`（历史工作事实）。',
     )
 
 
@@ -487,7 +597,7 @@ class DeleteMemoryArguments(BaseModel):
     )
     memory_type: MemoryTargetType = Field(
         default='auto',
-        description='可选记忆类型消歧：`auto`（默认自动识别）、`cognition`、`working_experience`、`working_fact`。',
+        description='可选记忆类型消歧：`auto`（默认自动识别）、`cognition`（长期认知）、`working_experience`（可复用操作经验）、`working_fact`（历史工作事实）。',
     )
 
 
@@ -520,12 +630,12 @@ class ArchiveWorkingMemoryArguments(BaseModel):
     )
     include_current_turn: StrictBool = Field(
         default=False,
-        description='是否一并将当前正在执行的本轮工作过程纳入本次整理（设为 true 时会在本轮收尾提交后自动合并归档，无需手填工具 JSON）。',
+        description='是否一并将当前正在执行的本轮工作过程纳入本次整理（设为 true 时会在本轮收尾提交后自动合并归档，无需手动复述过程）。',
     )
     conclusion: StrictStr = Field(
         default='',
         max_length=2000,
-        description='可选补充一句本组工作轮次的目标与最终结论，帮助更准确地提炼操作经验与生效条件。',
+        description='可选补充一句本组工作轮次的目标与最终结论，有助于提炼「适用前提」与「推荐解法」。',
     )
     tags: list[StrictStr] = Field(
         default_factory=list,
@@ -547,7 +657,7 @@ class ArchiveHistoryWorkingMemoryArguments(BaseModel):
     conclusion: StrictStr = Field(
         default='',
         max_length=2000,
-        description='可选补充一句本组工作轮次的目标与最终结论，帮助更准确地提炼操作经验与生效条件。',
+        description='可选补充一句本组工作轮次的目标与最终结论，有助于提炼「适用前提」与「推荐解法」。',
     )
     tags: list[StrictStr] = Field(
         default_factory=list,
@@ -671,6 +781,286 @@ def _render_overview_feedback(
     return with_feedback(execution, '\n'.join(lines))
 
 
+def _render_indented_fenced_block(text: str, indent: str = '     ') -> list[str]:
+    return [f'{indent}{line}' for line in _wrap_fenced_text_block(text).splitlines()]
+
+
+def _format_time_tag(memory_at: datetime | str | None, created_at: datetime | str | None) -> str:
+    if memory_at:
+        return f'发生于 {_format_dt(memory_at)}'
+    if created_at:
+        return f'记录于 {_format_dt(created_at)}'
+    return '时间未知'
+
+
+def _format_step_time(step: Mapping[str, Any]) -> str:
+    value = step.get('memory_at') or step.get('created_at')
+    if not value:
+        return '未知时间'
+    return _format_dt(value)
+
+
+def _truncate_text_with_note(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f'{text[:limit]}\n…（已截断，原文共 {len(text)} 字）'
+
+
+def _render_inline_or_multiline(prefix: str, text: str, continuation_indent: str) -> list[str]:
+    cleaned = (text or '').strip()
+    if not cleaned:
+        return []
+    if '\n' in cleaned or (len(cleaned) > 200 and '\r' in cleaned):
+        return [prefix.rstrip(), *_render_indented_fenced_block(cleaned, continuation_indent)]
+    return [f'{prefix}{_sanitize_inline(cleaned)}']
+
+
+def _format_bounded_code_list(values: list[str], *, limit: int, unit: str) -> str:
+    shown = [f'`{_sanitize_inline(v)}`' for v in values[:limit] if _sanitize_inline(v)]
+    if not shown:
+        return ''
+    suffix = f'（其余 {len(values) - limit} {unit}已略）' if len(values) > limit else ''
+    return '、'.join(shown) + suffix
+
+
+def _format_degraded_notice(degraded_channels: Any) -> str:
+    if not degraded_channels:
+        return ''
+    labels: list[str] = []
+    seen: set[str] = set()
+    for ch in degraded_channels:
+        label = _DEGRADED_CHANNEL_LABELS.get(str(ch))
+        if label and label not in seen:
+            seen.add(label)
+            labels.append(label)
+    if not labels:
+        return ''
+    return f"> 注：{'、'.join(labels)}通道本次检索暂不可用，以上结果可能不完整。"
+
+
+def _append_category_and_tags(
+    meta_parts: list[str],
+    item: Mapping[str, Any],
+    category_labels: Mapping[str, str],
+) -> None:
+    cat = str(item.get('category') or '').strip()
+    if cat:
+        meta_parts.append(f'分类：{category_labels.get(cat, cat)}')
+    tags = [str(t).strip() for t in (item.get('tags') or []) if str(t).strip()]
+    if tags:
+        meta_parts.append('标签：' + '、'.join(tags))
+
+
+def _append_owner(meta_parts: list[str], owner_raw: Any) -> None:
+    owner = str(owner_raw or '').strip()
+    if owner:
+        meta_parts.append(f'归属：{_OWNER_LABELS.get(owner.lower(), owner)}')
+
+
+def _layer_label_for_channel(layer_raw: Any, channel: str) -> str:
+    layer = str(layer_raw or '').strip().lower()
+    if not layer:
+        return ''
+    if channel == 'schema' and layer == 'l6_schema':
+        return ''
+    if channel == 'proactive' and layer == 'l7_intention':
+        return ''
+    return _LAYER_LABELS.get(layer, '')
+
+
+def _render_recall_history_suffix(chain: Any) -> str:
+    if not isinstance(chain, list) or len(chain) <= 1:
+        return ''
+    parts: list[str] = []
+    history = chain[1:]
+    for step in history[:_MAX_EVOLUTION_HISTORY_DISPLAY]:
+        if not isinstance(step, Mapping):
+            continue
+        prev_time = _format_step_time(step)
+        prev_text = _sanitize_inline(str(step.get('content') or ''))
+        if prev_text:
+            parts.append(f'此前版本 `{prev_time}`：{prev_text}')
+    if len(history) > _MAX_EVOLUTION_HISTORY_DISPLAY:
+        parts.append(f'更早 {len(history) - _MAX_EVOLUTION_HISTORY_DISPLAY} 个历史版本已略')
+    return f'（{"；".join(parts)}）' if parts else ''
+
+
+def _render_recall_item(
+    idx: int,
+    item: Mapping[str, Any],
+    *,
+    channel: str,
+    category_labels: Mapping[str, str],
+) -> list[str]:
+    mem_id = str(item.get('memory_id') or '')
+    score = float(item.get('score') or 0.0)
+    time_tag = _format_time_tag(item.get('memory_at'), item.get('created_at'))
+    content = str(item.get('content') or '')
+    item_channel = channel if channel in ('working_fact', 'working_experience') else str(item.get('channel') or channel)
+
+    if item_channel == 'working_fact':
+        meta_parts: list[str] = []
+        subject = _sanitize_inline(str(item.get('subject') or ''))
+        if subject:
+            meta_parts.append(f'对象：{subject}')
+        fact_chain_summary = str(item.get('fact_chain_summary') or '').strip()
+        if fact_chain_summary:
+            meta_parts.append('有演变')
+        meta_parts.extend([f'相关度 {score:.2f}', time_tag])
+        _append_category_and_tags(meta_parts, item, category_labels)
+        lines = [
+            f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）',
+            '   - **当前事实**：',
+            *_render_indented_fenced_block(content, '     '),
+        ]
+        if fact_chain_summary:
+            lines.extend(_render_inline_or_multiline('   - **演变摘要**：', fact_chain_summary, '     '))
+        details = str(item.get('details') or '').strip()
+        if details:
+            lines.append('   - **原文细节**：')
+            lines.extend(_render_indented_fenced_block(_truncate_text_with_note(details, _MAX_FACT_DETAILS_CHARS), '     '))
+        files = [str(f) for f in (item.get('files') or []) if str(f).strip()]
+        if files:
+            lines.append(f"   - **涉及文件**：{_format_bounded_code_list(files, limit=_MAX_FILES_DISPLAY, unit='个文件')}")
+        return lines
+
+    if item_channel == 'working_experience':
+        meta_parts = []
+        if str(item.get('via') or '') == 'fact_link':
+            meta_parts.append('有事实背书')
+        confidence = item.get('confidence')
+        if confidence is not None:
+            meta_parts.append(f'置信度 {float(confidence):.2f}')
+        meta_parts.extend([f'相关度 {score:.2f}', time_tag])
+        _append_category_and_tags(meta_parts, item, category_labels)
+        lines = [f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）']
+        task = str(item.get('task') or '').strip()
+        solution = str(item.get('solution') or '').strip()
+        boundary_envs = str(item.get('boundary_envs') or '').strip()
+        if task and solution:
+            lines.extend(_render_inline_or_multiline('   - **适用场景**：', task, '     '))
+            if boundary_envs:
+                lines.extend(_render_inline_or_multiline('   - **适用前提**：', boundary_envs, '     '))
+            lines.append('   - **推荐解法**：')
+            lines.extend(_render_indented_fenced_block(solution, '     '))
+        else:
+            if boundary_envs:
+                lines.extend(_render_inline_or_multiline('   - **适用前提**：', boundary_envs, '     '))
+            lines.append('   - **经验内容**：')
+            lines.extend(_render_indented_fenced_block(content, '     '))
+        source_fact_ids = [str(fid) for fid in (item.get('source_fact_ids') or []) if str(fid).strip()]
+        if source_fact_ids:
+            lines.append(
+                f"   - **依据事实**：{_format_bounded_code_list(source_fact_ids, limit=_MAX_SOURCE_FACT_IDS_DISPLAY, unit='条事实')}"
+            )
+        files = [str(f) for f in (item.get('files') or []) if str(f).strip()]
+        if files:
+            lines.append(f"   - **涉及文件**：{_format_bounded_code_list(files, limit=_MAX_FILES_DISPLAY, unit='个文件')}")
+        return lines
+
+    capsule_memories = item.get('capsule_memories') or []
+    if isinstance(capsule_memories, list) and capsule_memories:
+        meta_parts = ['会话事件胶囊', f'相关度 {score:.2f}', time_tag]
+        _append_owner(meta_parts, item.get('owner'))
+        _append_category_and_tags(meta_parts, item, category_labels)
+        lines = [f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）']
+        if content.strip():
+            lines.append('   - **事件主旨**：')
+            lines.extend(_render_indented_fenced_block(content, '     '))
+        lines.append(f'   - **关联细节与时间线**（由新至旧，共 {len(capsule_memories)} 条）：')
+        for member in capsule_memories[:_MAX_CAPSULE_MEMBERS_DISPLAY]:
+            if not isinstance(member, Mapping):
+                continue
+            member_time = _format_step_time(member)
+            member_text = _sanitize_inline(str(member.get('content') or ''))
+            history_suffix = _render_recall_history_suffix(member.get('evolution_chain'))
+            related_parts: list[str] = []
+            for rel in (member.get('related_memories') or []):
+                if not isinstance(rel, Mapping):
+                    continue
+                rel_time = _format_step_time(rel)
+                rel_text = _sanitize_inline(str(rel.get('content') or ''))
+                if rel_text:
+                    related_parts.append(f'关联记忆 `{rel_time}`：{rel_text}')
+            related_suffix = f'（{"；".join(related_parts)}）' if related_parts else ''
+            lines.append(f'     - `{member_time}`：{member_text}{history_suffix}{related_suffix}')
+        if len(capsule_memories) > _MAX_CAPSULE_MEMBERS_DISPLAY:
+            lines.append(f'     - （其余 {len(capsule_memories) - _MAX_CAPSULE_MEMBERS_DISPLAY} 条关联记忆已略）')
+        return lines
+
+    timeline_entries = item.get('timeline_entries') or []
+    if isinstance(timeline_entries, list) and timeline_entries:
+        meta_parts = ['同系列时间线', f'共 {len(timeline_entries)} 条', f'相关度 {score:.2f}', time_tag]
+        _append_owner(meta_parts, item.get('owner'))
+        _append_category_and_tags(meta_parts, item, category_labels)
+        lines = [
+            f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）',
+            '   - **同系列时间线**（由新至旧）：',
+        ]
+        for entry in timeline_entries[:_MAX_TIMELINE_ENTRIES_DISPLAY]:
+            if not isinstance(entry, Mapping):
+                continue
+            entry_time = _format_step_time(entry)
+            entry_text = _sanitize_inline(str(entry.get('content') or ''))
+            history_suffix = _render_recall_history_suffix(entry.get('evolution_chain'))
+            lines.append(f'     - `{entry_time}`：{entry_text}{history_suffix}')
+        if len(timeline_entries) > _MAX_TIMELINE_ENTRIES_DISPLAY:
+            lines.append(f'     - （更早 {len(timeline_entries) - _MAX_TIMELINE_ENTRIES_DISPLAY} 条同系列记录已略）')
+        return lines
+
+    evolution_chain = item.get('evolution_chain') or []
+    if isinstance(evolution_chain, list) and evolution_chain:
+        current_step = evolution_chain[0] if isinstance(evolution_chain[0], Mapping) else {}
+        current_text = str(current_step.get('content') or content or '')
+        meta_parts = []
+        layer_label = _layer_label_for_channel(item.get('layer') or current_step.get('layer'), item_channel)
+        if layer_label:
+            meta_parts.append(layer_label)
+        if len(evolution_chain) > 1:
+            meta_parts.append('有演变')
+        meta_parts.extend([f'相关度 {score:.2f}', time_tag])
+        _append_owner(meta_parts, item.get('owner'))
+        _append_category_and_tags(meta_parts, item, category_labels)
+        lines = [
+            f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）',
+            '   - **当前有效**：',
+            *_render_indented_fenced_block(current_text, '     '),
+        ]
+        history = evolution_chain[1:]
+        if history:
+            lines.append('   - **演变历程**（由新至旧，以下早期记录均已被当前版本取代）：')
+            for step in history[:_MAX_EVOLUTION_HISTORY_DISPLAY]:
+                if not isinstance(step, Mapping):
+                    continue
+                step_time = _format_step_time(step)
+                step_text = _sanitize_inline(str(step.get('content') or ''))
+                step_spec = _sanitize_inline(str(step.get('speculate') or ''))
+                spec_suffix = f'（推断备注：{step_spec}）' if step_spec else ''
+                lines.append(f'     - `{step_time}`：{step_text}{spec_suffix}')
+            if len(history) > _MAX_EVOLUTION_HISTORY_DISPLAY:
+                lines.append(f'     - （更早 {len(history) - _MAX_EVOLUTION_HISTORY_DISPLAY} 个历史版本已略）')
+        top_speculate = _sanitize_inline(str(item.get('speculate') or current_step.get('speculate') or ''))
+        if top_speculate:
+            lines.append(f'   - **推断备注**（系统推测，非明确原话）：{top_speculate}')
+        return lines
+
+    meta_parts = []
+    layer_label = _layer_label_for_channel(item.get('layer'), item_channel)
+    if layer_label:
+        meta_parts.append(layer_label)
+    meta_parts.extend([f'相关度 {score:.2f}', time_tag])
+    _append_owner(meta_parts, item.get('owner'))
+    _append_category_and_tags(meta_parts, item, category_labels)
+    lines = [
+        f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）',
+        *_render_indented_fenced_block(content, '   '),
+    ]
+    speculate = _sanitize_inline(str(item.get('speculate') or ''))
+    if speculate:
+        lines.append(f'   - **推断备注**（系统推测，非明确原话）：{speculate}')
+    return lines
+
+
 def _make_render_recall_feedback(category_labels: Mapping[str, str]):
     def _render_recall_feedback(
         _arguments: RecallMemoryArguments,
@@ -686,13 +1076,16 @@ def _make_render_recall_feedback(category_labels: Mapping[str, str]):
         items = payload.get('items') or []
         scope = str(payload.get('scope') or 'all')
         scope_label = _SCOPE_LABELS.get(scope, scope)  # type: ignore[arg-type]
+        degraded_notice = _format_degraded_notice(payload.get('degraded_channels'))
         if not items:
-            return with_feedback(
-                execution,
-                f'### 记忆语义召回结果（{scope_label}）\n'
-                f"- 检索词：{_sanitize_inline(str(payload.get('query') or ''))}\n"
+            empty_lines = [
+                f'### 记忆语义召回结果（{scope_label}）',
+                f"- 检索词：{_sanitize_inline(str(payload.get('query') or ''))}",
                 '- 结果：未找到高相关长期记忆（可放宽检索范围 `scope="all"`，或调用 `list_memories` 浏览目录）。',
-            )
+            ]
+            if degraded_notice:
+                empty_lines.extend(['', degraded_notice])
+            return with_feedback(execution, '\n'.join(empty_lines))
 
         lines = [
             f'### 记忆语义召回结果（{scope_label}，共命中 {len(items)} 条）',
@@ -711,18 +1104,11 @@ def _make_render_recall_feedback(category_labels: Mapping[str, str]):
                 continue
             lines.extend(['', f'#### {_CHANNEL_LABELS.get(ch, ch)}（{len(group_items)} 条）'])
             for idx, it in enumerate(group_items, 1):
-                mem_id = str(it.get('memory_id') or '')
-                score = float(it.get('score') or 0.0)
-                cat = str(it.get('category') or '')
-                tags = [str(t) for t in (it.get('tags') or []) if str(t).strip()]
-                created_text = _format_dt(it.get('created_at'))
-                meta_parts = [f'相关性 {score:.2f}', f'记录于 {created_text}']
-                if cat:
-                    meta_parts.append(f'分类：{category_labels.get(cat, cat)}')
-                if tags:
-                    meta_parts.append('标签：' + '、'.join(tags))
-                lines.append(f'{idx}. `memory_id={mem_id}`（{"；".join(meta_parts)}）')
-                lines.append(_wrap_fenced_text_block(str(it.get('content') or '')))
+                lines.append('')
+                lines.extend(_render_recall_item(idx, it, channel=ch, category_labels=category_labels))
+
+        if degraded_notice:
+            lines.extend(['', degraded_notice])
 
         return with_feedback(execution, '\n'.join(lines))
 
@@ -1030,8 +1416,8 @@ def build_hy_memory_tools(
     if allow_current_turn_archive and 'archive_working_memory' not in active_profile.tool_descriptions:
         archive_desc = (
             '根据选定的一组工作轮次句柄 `run_ids`（可选设 `include_current_turn=true` 纳入本轮自身），'
-            '由系统在后台自动还原这些轮次的完整工具调用与观测轨迹并提炼为“可复用操作经验”（如何组合工具排查与解决问题的套路），'
-            '无需手动复述工具 JSON。'
+            '自动还原这些轮次的完整工具调用与观测轨迹，提炼沉淀为「可复用操作经验」（含适用场景、适用前提与操作解法）'
+            '及「历史工作事实」（含对象、客观结论与原文细节），无需手动复述过程。'
         )
 
     registry: dict[str, RegisteredTool] = {
@@ -1132,6 +1518,7 @@ __all__ = [
     'DeleteMemoryArguments',
     'HY_MEMORY_COGNITION_TOOL_NAMES',
     'HY_MEMORY_READONLY_TOOL_NAMES',
+    'HY_MEMORY_RECALL_RESULT_GUIDE',
     'HY_MEMORY_TOOL_NAMES',
     'HY_MEMORY_WORKING_TOOL_NAMES',
     'HyMemoryStore',
@@ -1139,7 +1526,10 @@ __all__ = [
     'HyMemoryToolPreset',
     'ListMemoriesArguments',
     'ListWorkHistoryArguments',
+    'MemoryCapsuleMember',
+    'MemoryCapsuleRelatedItem',
     'MemoryCategory',
+    'MemoryEvolutionStep',
     'MemoryListItem',
     'MemoryListResult',
     'MemoryMutationResult',
@@ -1148,6 +1538,7 @@ __all__ = [
     'MemoryRecallResult',
     'MemorySearchScope',
     'MemoryTargetType',
+    'MemoryTimelineEntry',
     'MemoryToolProfile',
     'MemoryWriteResult',
     'ReadMemoryOverviewArguments',
