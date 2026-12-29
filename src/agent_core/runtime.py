@@ -10,6 +10,7 @@ from .core.tool import BaseTool, RegisteredTool, ToolRegistry, build_builtin_reg
 from .core.tool.hooks import normalize_tool_hooks
 from .core.model import ContextInjection
 from .inbox import InboxPolicy
+from .memory import BUILTIN_MEMORY_TOOL_NAMES, MemoryScope, validate_memory_scope
 from .model.question_tree import new_tree_id
 from .scheduler import SchedulerSettings, utc_now
 from .sessions import DEFAULT_MERGE_SEPARATOR, QueueStatus, ResumeResult, SessionExpired, _UNSET
@@ -20,6 +21,7 @@ def _instance_tools(tools):
     available = {tool.name for tool in build_builtin_registrations()} | {
         'finish_task','emit_progress','create_reminder','list_reminders','delete_reminder',
         'search_memory','view_memory_query',
+        'search_self_history','view_self_history',
         'add_file_note','delete_file_note','search_file_notes','view_file_note_query'}
     result = tuple(tool.build_registration() if isinstance(tool, BaseTool) else tool for tool in tools)
     names = set()
@@ -37,6 +39,33 @@ def _instance_tools(tools):
     if 'finish_task' in registrations.entries:
         registrations.require_mode_tools()
     return result
+
+
+def _resolve_self_history_options(
+    tools,
+    *,
+    memory_scope: MemoryScope | None,
+    self_history_tools: bool,
+) -> tuple[tuple, MemoryScope | None]:
+    """校验并展开 self_history_tools 便捷开关，与显式 memory_scope 和工具集合对齐。"""
+    if type(self_history_tools) is not bool:
+        raise ValueError('self_history_tools 必须为布尔值')
+    if memory_scope is not None:
+        memory_scope = validate_memory_scope(memory_scope)
+    if not self_history_tools:
+        return tools, memory_scope
+    if memory_scope == 'all':
+        raise ValueError("self_history_tools=True 与 memory_scope='all' 冲突；请使用 memory_scope='agent_only' 或留空 None")
+    existing_names = {tool if isinstance(tool, str) else tool.name for tool in tools}
+    if existing_names & BUILTIN_MEMORY_TOOL_NAMES:
+        raise ValueError('self_history_tools=True 与旧任务树记忆工具 search_memory/view_memory_query 互斥')
+    additions = tuple(
+        name for name in ('search_self_history', 'view_self_history') if name not in existing_names
+    )
+    if additions:
+        tools = (*tools, *additions)
+    effective_scope: MemoryScope = 'agent_only' if memory_scope is None else memory_scope
+    return tools, effective_scope
 
 
 def _validate_instance_tool_hooks(tools, tool_hooks):
@@ -75,6 +104,7 @@ class TreeAgent:
                 prompt_options=session.prompt_options,
                 dynamic_context_provider=session.dynamic_context_provider,
                 auto_index_memory=session.auto_index_memory,
+                memory_scope=session.memory_scope,
                 inbox_policy=session.inbox_policy,
             )
             self._session = session
@@ -157,13 +187,16 @@ class AgentRuntime:
     """模型与运行配置共享，每个数据库适配器独立管理同名的树和驻留容量。"""
     def __init__(self, *, models, database=None, capacity=100, ttl_seconds=1800,
                  legacy_owner=None, settings=None, options=None, file_note_authorize=None,
-                 lease_seconds: float = 300.0, auto_index_memory: bool | None = None):
+                 lease_seconds: float = 300.0, auto_index_memory: bool | None = None,
+                 memory_scope: MemoryScope | None = None):
         self.database = database
         # 新接口在数据库内使用固定命名空间；可显式绑定旧版 owner 来接续现存树。
         self._owner = 'agent-core:trees' if legacy_owner is None else legacy_owner
         if not self._owner.strip():
             raise ValueError('旧版 owner 不能为空')
         auto_index_memory = _validate_auto_index_memory(auto_index_memory)
+        if memory_scope is not None:
+            memory_scope = validate_memory_scope(memory_scope)
         if auto_index_memory is True and models.embedding is None:
             raise ValueError('启用内置记忆工具或 auto_index_memory=True 时必须提供 Models.embedding')
         self.lease_seconds = validate_lease_seconds(lease_seconds)
@@ -172,6 +205,7 @@ class AgentRuntime:
         # 因此内部引擎关闭默认 memory_tools，避免无 embedding 时初始化被误拦。
         self._engine_options = dict(models=models,session_capacity=capacity,session_ttl_seconds=ttl_seconds,
                                     settings=settings,options=options,memory_tools=False,
+                                    memory_scope=memory_scope,
                                     auto_index_memory=auto_index_memory,reminder_tools=True,
                                     file_note_authorize=file_note_authorize,
                                     lease_seconds=self.lease_seconds,owner_id=self.owner_id)
@@ -198,7 +232,8 @@ class AgentRuntime:
     async def _restore_session(self, engine, tree_id, role, tools, mode, heartbeat=None, *,
                                guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                                dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                               auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
+                               auto_index_memory: bool | None = None, memory_scope: MemoryScope | None = None,
+                               inbox_policy: InboxPolicy | None = None):
         repo, tree = await self._metadata(engine,tree_id)
         if mode is None:
             policy = await repo.storage.read(repo.scope,'runtime_session')
@@ -207,15 +242,21 @@ class AgentRuntime:
             tools=tools,role=role,retention=tree.get('workspace_retention','per_node'),heartbeat=heartbeat,
             guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
             dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory,
-            inbox_policy=inbox_policy)
+            memory_scope=memory_scope,inbox_policy=inbox_policy)
 
     async def create(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode='queue',
                      workspace_retention='per_node', heartbeat: SchedulerSettings | None = None,
                      guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                      dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                     auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
+                     auto_index_memory: bool | None = None, memory_scope: MemoryScope | None = None,
+                     self_history_tools: bool = False, inbox_policy: InboxPolicy | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
+        tools, memory_scope = _resolve_self_history_options(
+            tools,
+            memory_scope=memory_scope,
+            self_history_tools=self_history_tools,
+        )
         _validate_instance_tool_hooks(tools, tool_hooks)
         if prompt_options is not None and not isinstance(prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
@@ -235,16 +276,22 @@ class AgentRuntime:
             execution_mode,ContextInjection(),tools=tools,role=role,retention=workspace_retention,create=True,
             heartbeat=heartbeat,guidance_factory=guidance_factory,tool_hooks=tool_hooks,prompt_options=prompt_options,
             dynamic_context_provider=dynamic_context_provider,auto_index_memory=auto_index_memory,
-            inbox_policy=inbox_policy)
+            memory_scope=memory_scope,inbox_policy=inbox_policy)
         return TreeAgent(self,session,tree_id)
 
     async def restore(self, *, tree_id, role, database=None, tools=(), persist_new_nodes=True, execution_mode=None,
                       start_node_id=None, heartbeat: SchedulerSettings | None = None,
                       guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                       dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
-                      auto_index_memory: bool | None = None, inbox_policy: InboxPolicy | None = None):
+                      auto_index_memory: bool | None = None, memory_scope: MemoryScope | None = None,
+                      self_history_tools: bool = False, inbox_policy: InboxPolicy | None = None):
         engine = self._engine_for(database)
         tools = _instance_tools(tools)
+        tools, memory_scope = _resolve_self_history_options(
+            tools,
+            memory_scope=memory_scope,
+            self_history_tools=self_history_tools,
+        )
         _validate_instance_tool_hooks(tools, tool_hooks)
         if prompt_options is not None and not isinstance(prompt_options, PromptOptions):
             raise TypeError('prompt_options 必须为 PromptOptions 实例或 None')
@@ -263,6 +310,7 @@ class AgentRuntime:
                                                   prompt_options=prompt_options,
                                                   dynamic_context_provider=dynamic_context_provider,
                                                   auto_index_memory=auto_index_memory,
+                                                  memory_scope=memory_scope,
                                                   inbox_policy=inbox_policy)
         else:
             if heartbeat is not None:
@@ -275,7 +323,7 @@ class AgentRuntime:
             session = await engine.sessions._open(self._owner,new_tree_id(),'fork','queue' if execution_mode is None else execution_mode,
                 context,reminders=repo,tools=tools,role=role,guidance_factory=guidance_factory,tool_hooks=tool_hooks,
                 prompt_options=prompt_options,dynamic_context_provider=dynamic_context_provider,
-                auto_index_memory=auto_index_memory,inbox_policy=inbox_policy)
+                auto_index_memory=auto_index_memory,memory_scope=memory_scope,inbox_policy=inbox_policy)
         return TreeAgent(self,session,tree_id)
 
     async def tree(self, tree_id: str, *, database=None, include_display: bool = True):

@@ -1,6 +1,11 @@
 from .core import AgentCore, AgentCoreError, AgentInput, AgentResult, CoreSettings, ProgressGuidance, PromptOptions, RequestGuidance
 from .agent import Agent, AgentEvent, FinishTask, ToolContext
-from .memory import BUILTIN_MEMORY_TOOL_NAMES
+from .memory import (
+    ALL_BUILTIN_MEMORY_TOOL_NAMES,
+    BUILTIN_MEMORY_TOOL_NAMES,
+    MemoryScope,
+    SELF_HISTORY_TOOL_NAMES,
+)
 from .providers import Models, RuntimeSettings, ChatProvider, EmbeddingProvider, OpenAIEmbedding
 from .storage import Storage, StorageConflict
 from .adapters import SQLiteStorage, MySQLStorage, schema_sql
@@ -77,8 +82,14 @@ from .core.tool import (
     build_file_search_registration,
     build_file_candidates_registration,
     MemoryQueryViewer,
+    SearchSelfHistoryArguments,
+    ViewSelfHistoryArguments,
     build_memory_search_registration,
     build_memory_view_registration,
+    build_self_history_search_registration,
+    build_self_history_view_registration,
+    render_self_history_search_feedback,
+    render_self_history_view_feedback,
 )
 from .file_notes import (
     DEFAULT_FILE_NOTE_CACHE_POOL,

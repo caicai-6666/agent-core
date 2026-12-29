@@ -1,4 +1,4 @@
-"""一次记忆检索的独立条件容器；六个方法通过检索子Agent工具适配调用。"""
+"""一次记忆检索的独立条件容器；方法通过检索子Agent工具适配调用。"""
 from datetime import date as calendar_date, datetime, time, timedelta, timezone
 from typing import Literal
 
@@ -11,18 +11,28 @@ from .schema import (
 )
 
 TaskEndStatus = Literal['complete', 'cancelled', 'superseded', 'failed']
-_QUERY_FIELDS = ('user_input', 'intermediate_output', 'final_output')
+MemoryScope = Literal['all', 'agent_only']
+_ALL_QUERY_FIELDS = ('user_input', 'intermediate_output', 'final_output')
+_AGENT_ONLY_QUERY_FIELDS = ('intermediate_output', 'final_output', 'action_trace')
 _BEIJING = timezone(timedelta(hours=8))
 
 
+def _validate_scope(scope: object) -> MemoryScope:
+    if type(scope) is str and scope in ('all', 'agent_only'):
+        return scope  # type: ignore[return-value]
+    raise ValueError(f"不支持的记忆范围：{scope!r}，仅支持 'all' 或 'agent_only'。")
+
+
 class RetrievalConditions(RetrievalModel):
-    """允许尚未选择字段的编辑状态；正式执行时再校验至少一个字段。"""
+    """允许尚未选择字段的编辑状态；正式执行时校验查询或过滤条件非空。"""
     created_from: int | None = Field(default=None, ge=0, strict=True, description='任务创建时间下界，UTC Unix毫秒，包含边界；null表示不限。')
     created_before: int | None = Field(default=None, ge=0, strict=True, description='任务创建时间上界，UTC Unix毫秒，不含边界；null表示不限。')
     statuses: tuple[TaskEndStatus, ...] | None = Field(default=None, description='限定的任务终态；null表示不限，不允许空列表或重复状态。')
+    recent_limit: int | None = Field(default=None, strict=True, ge=1, le=50, description='最多返回的最近历史轮次数量；null表示使用默认上限。')
     user_input: str | None = Field(default=None, min_length=1, description='用户输入字段的查询正文；null表示不启用该字段。')
     intermediate_output: str | None = Field(default=None, min_length=1, description='中途输出字段的查询正文；null表示不启用该字段。')
     final_output: str | None = Field(default=None, min_length=1, description='最终结论字段的查询正文；null表示不启用该字段。')
+    action_trace: str | None = Field(default=None, min_length=1, description='历史公开动作摘要字段的查询正文；null表示不启用该字段。')
 
     @model_validator(mode='after')
     def validate_filters(self):
@@ -38,9 +48,10 @@ class RetrievalConditions(RetrievalModel):
 class MemoryRetrievalSession:
     """每次检索调用创建一个实例，不跨调用共享查询条件或执行结果。"""
 
-    def __init__(self, request: MemoryRetrievalRequest | dict, *, search):
+    def __init__(self, request: MemoryRetrievalRequest | dict, *, search, scope: MemoryScope = 'all'):
         self._request = MemoryRetrievalRequest.model_validate(request)
         self._search = search
+        self._scope: MemoryScope = _validate_scope(scope)
         self._executing = False
         self._conditions = RetrievalConditions()
         self._result: MemoryRetrievalResult | None = None
@@ -48,6 +59,10 @@ class MemoryRetrievalSession:
     @property
     def request(self) -> MemoryRetrievalRequest:
         return self._request
+
+    @property
+    def scope(self) -> MemoryScope:
+        return self._scope
 
     @property
     def conditions(self) -> RetrievalConditions:
@@ -92,8 +107,15 @@ class MemoryRetrievalSession:
         """替换任务终态限制；null清除限制，不能传入进行中等非终态。"""
         return self._replace(statuses=statuses)
 
+    def set_recent_limit(self, limit: int | None = None) -> RetrievalConditions:
+        """设置最多返回的最近历史轮次数量；null恢复默认上限。"""
+        return self._replace(recent_limit=limit)
+
     def set_user_input_query(self, query: str | None) -> RetrievalConditions:
         """设置用户输入查询文本；再次设置替换原值，null取消该字段召回。"""
+        if self._scope != 'all':
+            raise ModelActionRejected('当前检索范围不支持用户输入字段，条件未更新。',
+                '请使用当前提供的历史言行与动作摘要字段工具设置条件。')
         return self._replace(user_input=query)
 
     def set_intermediate_output_query(self, query: str | None) -> RetrievalConditions:
@@ -104,6 +126,13 @@ class MemoryRetrievalSession:
         """设置最终结论查询文本；再次设置替换原值，null取消该字段召回。"""
         return self._replace(final_output=query)
 
+    def set_action_trace_query(self, query: str | None) -> RetrievalConditions:
+        """设置历史公开动作摘要查询文本；再次设置替换原值，null取消该字段召回。"""
+        if self._scope != 'agent_only':
+            raise ModelActionRejected('当前检索范围不支持公开动作摘要字段，条件未更新。',
+                '请使用当前提供的检索字段工具设置条件。')
+        return self._replace(action_trace=query)
+
     async def execute_query(self) -> MemoryRetrievalResult:
         """成功包括空结果；依赖失败不发布部分候选，也不改写已设置的条件。"""
         if self._result is not None:
@@ -111,14 +140,42 @@ class MemoryRetrievalSession:
         if self._executing:
             return MemoryRetrievalResult(status='error', error_code='query_busy',
                 error='查询正在执行，尚未得到结果；请等待当前查询结束，不重复发起相同查询。')
-        queries = tuple(FieldQuery(field=field, query=getattr(self._conditions, field))
-                        for field in _QUERY_FIELDS if getattr(self._conditions, field) is not None)
-        if not queries:
-            return MemoryRetrievalResult(status='error', error_code='missing_query',
-                error='尚未启用检索字段，本次未执行查询。请通过 set_user_input_query、'
-                      'set_intermediate_output_query 或 set_final_output_query 设置至少一个非空查询，再调用 execute_query。')
-        plan = RetrievalPlan(queries=queries, created_from=self._conditions.created_from,
-            created_before=self._conditions.created_before, statuses=self._conditions.statuses)
+        allowed_fields = _AGENT_ONLY_QUERY_FIELDS if self._scope == 'agent_only' else _ALL_QUERY_FIELDS
+        queries = tuple(
+            FieldQuery(field=field, query=getattr(self._conditions, field))
+            for field in allowed_fields
+            if getattr(self._conditions, field) is not None
+        )
+        has_filter = any(
+            value is not None
+            for value in (
+                self._conditions.created_from,
+                self._conditions.created_before,
+                self._conditions.statuses,
+                self._conditions.recent_limit,
+            )
+        )
+        if not queries and not has_filter:
+            if self._scope == 'agent_only':
+                hint = (
+                    '尚未设置查询关键词或过滤条件，本次未执行查询。'
+                    '请设置时间范围（set_time_filter）、任务终态（set_status_filter）、最近轮数（set_recent_limit），'
+                    '或启用 set_action_trace_query / set_intermediate_output_query / set_final_output_query 后再调用 execute_query。'
+                )
+            else:
+                hint = (
+                    '尚未设置查询关键词或过滤条件，本次未执行查询。'
+                    '请设置时间范围（set_time_filter）、任务终态（set_status_filter）、最近轮数（set_recent_limit），'
+                    '或启用 set_user_input_query / set_intermediate_output_query / set_final_output_query 后再调用 execute_query。'
+                )
+            return MemoryRetrievalResult(status='error', error_code='missing_query', error=hint)
+        plan = RetrievalPlan(
+            queries=queries,
+            created_from=self._conditions.created_from,
+            created_before=self._conditions.created_before,
+            statuses=self._conditions.statuses,
+            recent_limit=self._conditions.recent_limit,
+        )
         self._executing = True
         try:
             self._result = MemoryRetrievalResult(status='success', tasks=await self._search(plan))

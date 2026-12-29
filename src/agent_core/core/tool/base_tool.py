@@ -33,6 +33,7 @@ class BaseTool(ABC):
     retry_guidance = None
     read_pools: tuple[CachePool[Any], ...] = ()
     write_pools: tuple[CachePool[Any], ...] = ()
+    memory_indexable: bool = True
 
     def cache(self, pool: CachePool[T]) -> ReadOnlyCache[T] | WriteOnlyCache[T] | ReadWriteCache[T]:
         """在 execute 期间按声明权限获取缓存池受限句柄。"""
@@ -71,4 +72,5 @@ class BaseTool(ABC):
         return RegisteredTool(self.name, self.description, self.arguments_model, self.prepare,
             executor=self.execute, hooks=(*hooks, FeedbackOnlyHook(self._render)),
             retry_guidance=self.retry_guidance,
-            read_pools=self.read_pools, write_pools=self.write_pools)
+            read_pools=self.read_pools, write_pools=self.write_pools,
+            memory_indexable=self.memory_indexable)

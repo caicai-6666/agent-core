@@ -42,6 +42,8 @@ class RegisteredTool:
     # 工具可选声明读写缓存池；留空表示普通一次性工具，运行期零额外开销。
     read_pools: tuple[CachePool[Any], ...] = ()
     write_pools: tuple[CachePool[Any], ...] = ()
+    # 控制该工具调用与结果是否允许进入自身历史记忆索引与公开动作摘要。
+    memory_indexable: bool = True
 
     def __post_init__(self):
         # 注册时复制容器，外部列表追加不会影响本工具，更不会影响其他工具。
@@ -52,6 +54,8 @@ class RegisteredTool:
             raise ValueError('重复失败指导必须为非空文本')
         if type(self.persist_result) is not bool:
             raise TypeError('结构化结果持久化声明必须为布尔值')
+        if type(self.memory_indexable) is not bool:
+            raise TypeError('记忆可索引声明必须为布尔值')
         if any(not callable(hook) for hook in self.hooks):
             raise TypeError('工具钩子必须可调用')
         seen_pools: dict[tuple[str, str], CachePool[Any]] = {}
@@ -170,6 +174,10 @@ class ToolRegistry:
 
     def output_kinds(self):
         return {name:entry.output_kind for name,entry in self.entries.items() if entry.output_kind is not None}
+
+    def non_indexable_tool_names(self) -> frozenset[str]:
+        """返回声明为不可进入记忆索引与历史动作摘要的工具名集合。"""
+        return frozenset(name for name, entry in self.entries.items() if not entry.memory_indexable)
 
     def definitions(self):
         return [entry.definition() for entry in self.entries.values()]

@@ -47,7 +47,7 @@ await database.close()
 | `restore(..., persist_new_nodes=True)` | 找不到树时抛出 `KeyError`。复用驻留状态或按已登记的策略冷恢复。持久实例的句柄在空闲驱逐后可以继续 `generate`。 |
 | `restore(..., persist_new_nodes=False)` | 复制树头或 `start_node_id` 的已提交上下文；`instance_id` 是分身自己的标识，`tree_id` 是来源。旧工作区已按 `latest` 策略释放时，历史派生返回冲突。 |
 
-`tools` 接收库内置工具的名称（如 `workspace_add`、`emit_progress`、`create_reminder`、`add_file_note`、`delete_file_note`、`search_file_notes`、`view_file_note_query`）和业务 `RegisteredTool` 对象。每个实例仅装配所选工具和必需的 `finish_task`。可显式传入满足终态契约的自定义 `finish_task` 注册。恢复或派生时由宿主重新提供角色与工具；同一驻留本体需保持一致，业务回调和数据库凭据不写入树记录。分身可独立选择具有副作用的工具，库内提醒归属本体，文件备忘随分身独立内存库与本体隔离。
+`tools` 接收库内置工具的名称（如 `workspace_add`、`emit_progress`、`create_reminder`、`add_file_note`、`delete_file_note`、`search_file_notes`、`view_file_note_query`、`search_memory`、`view_memory_query`、`search_self_history`、`view_self_history`）和业务 `RegisteredTool` 对象。每个实例仅装配所选工具和必需的 `finish_task`。可显式传入满足终态契约的自定义 `finish_task` 注册。恢复或派生时由宿主重新提供角色与工具；同一驻留本体需保持一致，业务回调和数据库凭据不写入树记录。分身可独立选择具有副作用的工具，库内提醒归属本体，文件备忘随分身独立内存库与本体隔离。
 
 `generate` 返回任务句柄。用 `await job.result()` 等待终态，或用 `async for event in job.events()` 观察事件。`execution_mode="queue"` 依优先级及入队顺序领取；`"interruptible"` 同样排队，额外支持 `await agent.stop(job.id)` 和 `await agent.redirect(job.id, "新指令")`。定向替代优先接续旧任务；普通业务队列先处理已到期提醒，再处理等待中的业务任务，空闲时执行心跳。
 
@@ -66,9 +66,9 @@ await database.close()
 - `deferred=True` 登记任务后等待显式激活；宿主可在首次订阅时调用 `await job.activate()`。重启后恢复实例并调用 `await agent.activate(task_id)` 可重新获得句柄。等待激活的任务不会阻塞其他已就绪任务。`agent.redirect(task_id, instruction, deferred=True)` 同样支持延迟激活：会立即打断目标任务进入 `superseded`，同时将替代任务保持在 `pending_activation` 直到宿主调用 `activate()`。
 - `guidance_factory` 可在 `create`、`restore` 绑定会话默认临时请求提示策略（如 `ProgressGuidance.factory(interval_seconds=60.0)`），也可在 `generate(..., guidance_factory=...)` 按单任务覆盖或传 `None` 临时关闭。工厂为进程内 Python 回调，不写入持久队列 JSON；`ProgressGuidance.factory(...)` 支持按参数值比较相等，便于持久实例 `restore` 核对配置一致性，空闲驱逐后冷重绑自动保留原工厂。
 - `dynamic_context_provider`（`Callable[[], str | None | Awaitable[str | None]] | None = None`）可在 `Agent`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上注入。每轮任务开始执行时（覆盖 `user`、`business`、`reminder`、`heartbeat` 四类轮次）实时调用一次形成本轮只读快照，返回非空字符串时作为独立 `user` 消息紧随工作区（无工作区时紧随历史前缀）之后、当前任务输入之前注入模型上下文，保证 `[system_prompt, *history_messages]` 前缀字节级稳定以复用 Prefix Cache；返回 `None`、空串或纯空白时自动省略，不写入 `system_prompt`、`WorkspacePayload` 或历史记录；回调异常不静默吞掉，按任务失败收束并释放租约。驻留重开核对回调一致性，空闲驱逐后冷重绑自动保留原回调。
-- `auto_index_memory`（`bool | None = None`，默认 `None`）可在 `Agent`、`AgentRuntime`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上控制任务结束后的自动向量索引（`memory.index_task`）。默认为 `None` 时自动跟随当前实例/运行是否启用内置记忆工具（`Agent` 默认 `memory_tools=True`，保持原有默认自动索引前向兼容；当 `memory_tools=False` 或 `AgentRuntime` 托管实例未装配 `search_memory`/`view_memory_query` 时自动停止，不触发 `embed` 请求、不写入 `memory`/`embedding:*` 记录，也不产生 `embedding_deferred` / `memory.deferred`）；调用方也可显式传入 `True` 或 `False` 强制开启或关闭自动索引。**内置记忆工具集与通用 [`agent_core.hy_memory`](hy-memory.md) 工具集严格互斥**，同一实例同时装配 `hy-memory` 工具与内置记忆或 `auto_index_memory=True` 时会立即抛出 `ValueError`。`AgentRuntime` 驻留重开核对配置一致性，空闲驱逐后冷重绑自动保留。关闭自动索引后，如后续按需恢复记忆检索，仍会在 `search_memory` 命中历史祖先节点时由 `Memory.search()` 自动补齐索引。
+- `auto_index_memory`（`bool | None = None`，默认 `None`）可在 `Agent`、`AgentRuntime`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上控制任务结束后的自动向量索引（`memory.index_task`）。默认为 `None` 时自动跟随当前实例/运行是否启用内置记忆或自身历史回溯工具（`Agent` 默认 `memory_tools=True`，保持原有默认自动索引前向兼容；当 `memory_tools=False` 且未启用 `self_history_tools=True`，或 `AgentRuntime` 托管实例未装配 `search_memory`/`view_memory_query`/`search_self_history`/`view_self_history` 时自动停止，不触发 `embed` 请求、不写入 `memory`/`embedding:*` 记录，也不产生 `embedding_deferred` / `memory.deferred`）；调用方也可显式传入 `True` 或 `False` 强制开启或关闭自动索引。**通用 [`agent_core.hy_memory`](hy-memory.md#记忆模式与双轨共存矩阵) 工具集与旧版内置全量记忆（`memory_scope='all'`、`search_memory`/`view_memory_query`）继续严格互斥，但支持与内置 `agent_only` 自身历史回溯（`self_history_tools=True` 或 `search_self_history`/`view_self_history`）双轨共存**；混用 `hy-memory` 与 `memory_scope='all'`、同时启用两套内置工具或 `memory_scope` 不匹配时立即抛出 `ValueError`。`AgentRuntime` 驻留重开核对 `memory_scope` 与自动索引配置一致性，空闲驱逐后冷重绑自动保留。关闭自动索引后，如后续按需恢复记忆检索，仍会在带语义词检索命中历史祖先节点时由 `Memory.search()` 自动补齐索引（`search_self_history(recent_turns=...)` 等无语义词纯时间查询不触发向量化）。
 - `prompt_options`（`PromptOptions`，默认 `PromptOptions()`）可在 `Agent`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上控制主系统提示词与工作区上下文消息的模块化装配。默认 `workspace="auto"` 与 `compaction="auto"` 按当前实例实际装配的工具（及是否继承非空历史工作区）自动开关：未装配 `workspace_add` / `workspace_replace` / `workspace_delete` 且工作区为空时自动卸载工作区协议与工作区 `user` 消息，未装配 `compact_context` 时自动省略主动压缩指引；也可显式传入布尔值强制加载或强制卸载（包括在已有历史工作区的分身上设 `workspace=False`），或关闭 `interaction` / `relative_time`、追加 `output_guidance`、通过 `prompt_builder` 完全接管系统提示词构建。`PromptOptions` 不可变且按值比较，不写入树存储；驻留重开时核对一致性，持久实例空闲驱逐重绑时自动保留，分身可独立配置。
-- `tool_hooks` 可在 `Agent`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上按工具名称附加执行后钩子（`Mapping[str, Sequence[ToolHook]]`），适用于所有静态与动态装配的内置工具（包括 `workspace_*`、`compact_context`、`emit_progress`、`finish_task`、`search_memory`、`view_memory_query`、`*_reminder`、`*_file_note*`）以及自定义工具。注册表在装配时调用 `RegisteredTool.with_hooks(*hooks)`，将新增业务钩子插入已有业务钩子之后、末尾 `FeedbackOnlyHook` 之前，不破坏原注册项的不可变性与渲染契约；指定未启用或不存在的工具名立即抛出 `ValueError`。钩子为进程内回调，不写入树存储；持久实例空闲驱逐重绑时自动保留，驻留重开时核对一致性。为默认心跳 `finish_task` 附加业务钩子时仍保留安全静默裁剪：`ToolOperationFailed` 会阻断裁剪并向模型反馈原因，裁剪前置拒绝时跳过额外业务钩子。
+- `tool_hooks` 可在 `Agent`、`AgentRuntime.create`、`AgentRuntime.restore`（含持久恢复与分身）及 `agent.sessions.*` 上按工具名称附加执行后钩子（`Mapping[str, Sequence[ToolHook]]`），适用于所有静态与动态装配的内置工具（包括 `workspace_*`、`compact_context`、`emit_progress`、`finish_task`、`search_memory`、`view_memory_query`、`search_self_history`、`view_self_history`、`*_reminder`、`*_file_note*`）以及自定义工具。注册表在装配时调用 `RegisteredTool.with_hooks(*hooks)`，将新增业务钩子插入已有业务钩子之后、末尾 `FeedbackOnlyHook` 之前，不破坏原注册项的不可变性与渲染契约；指定未启用或不存在的工具名立即抛出 `ValueError`。钩子为进程内回调，不写入树存储；持久实例空闲驱逐重绑时自动保留，驻留重开时核对一致性。为默认心跳 `finish_task` 附加业务钩子时仍保留安全静默裁剪：`ToolOperationFailed` 会阻断裁剪并向模型反馈原因，裁剪前置拒绝时跳过额外业务钩子。
 - `await agent.tree(include_display=True)` 与 `await runtime.tree(tree_id, database=None, include_display=True)` 返回只读 `TreeView`（含 `tree_id`、`head`、`active`、`workspace_retention` 及按创建顺序排列的全量 `TreeNode` 列表，覆盖主线与全部历史分支，不含工作区大对象与私有审计）。每个 `TreeNode` 携带 `started_at`、`finished_at`、`duration_ms` 计时字段（旧记录缺省为 `None`）与 `advance_head` 标记（旧记录缺省为 `True`，用于区分主干推进与旁路分支，包括在途 `generating` 节点）；当 `include_display=True`（默认）时附带只读 `display: TaskDisplay | None`（含持久化的非 delta 公开 `events`、驻留活跃任务的内存实时 `streaming_messages` 前缀与 `last_sequence`），传 `include_display=False` 时省略以节省读取开销。`runtime.tree(...)` 无需预先装配角色或工具即可打开整棵树渲染，找不到树时抛出 `KeyError`。
 - `AgentRuntime(..., lease_seconds=300.0)` 与 `Agent(..., lease_seconds=300.0)` 为每个运行实例分配唯一 `owner_id` 并维护执行租约（`active_lease`）：任务运行期间后台每 `lease_seconds / 3` 自动 CAS 续租，若检测到租约被外部接管或丢失则立即中断并取消本任务以防脑裂；任务终态、裁剪或恢复时同事务释放租约。
 - `await runtime.queue_status(tree_id, database=None) -> QueueStatus` 无状态只读查询指定树的 `ready_count`、`deferred_count`、`active_task_id`、`lease_owner_id`、`lease_expires_at` 与 `lease_expired`，**不创建驻留会话也不占用 `capacity`**，适合重启扫描与监控巡检；树不存在时抛出 `KeyError`。
@@ -89,7 +89,7 @@ await database.close()
 | 业务角色 | `role`：职责、规则、边界、输入输出与示例 | 按 `PromptOptions` 模块化追加交互、压缩与工作区协议（未使用时自动卸载） |
 | 个性化工具 | `RegisteredTool` 或 `tool_factory(ToolContext)` | 参数 Schema 校验、独立钩子、权威提交与反馈消息 |
 
-日常模型与 token 计数器为必需输入；`Models.embedding` 可为 `None`（默认 `None`），仅在启用内置记忆工具（`memory_tools=True` 或托管实例选入 `search_memory` / `view_memory_query`）或显式设置 `auto_index_memory=True` 时必需，缺失时抛出 `ValueError`。各模型可以使用完全不同的服务。`RuntimeSettings` 不绑定 vLLM HTTP 协议；vLLM 由随包适配器提供。
+日常模型与 token 计数器为必需输入；`Models.embedding` 可为 `None`（默认 `None`），仅在启用内置记忆工具（`memory_tools=True` 或托管实例选入 `search_memory` / `view_memory_query`）、内置 `agent_only` 自身历史回溯（`self_history_tools=True` 或选入 `search_self_history` / `view_self_history`）或显式设置 `auto_index_memory=True` 时必需，缺失时抛出 `ValueError`。各模型可以使用完全不同的服务。`RuntimeSettings` 不绑定 vLLM HTTP 协议；vLLM 由随包适配器提供。
 
 ---
 
@@ -281,7 +281,7 @@ tool = RegisteredTool("project_schedule", "按项目全称查询交付计划。"
 
 外部写操作须自行支持幂等，可信调用 ID 可从 `core.tool.registry.current_tool_call_id` 取得。`persist_result=True` 可随检查点保存结构化结果。`ToolExecution.after_commit` 只在提交成功后执行；它不是跨数据库分布式事务。可靠外部交付仍应由宿主提供 outbox/幂等接口，禁止把提交后网络发送描述为原子保证。
 
-可通过 `builtin_names` 选择工作区、`emit_progress` 中途输出与上下文整理工具；默认全选。`finish_task` 始终必需，可继承 `FinishTaskTool` 自定义参数与钩子。通用 PDF 查看工具（`view_pdf`）、通用文件检索/候选查看工具（`search_files`、`view_file_candidates`）以及通用外部认知记忆工具集（`agent_core.hy_memory.build_hy_memory_tools`，详见[通用 hy-memory 长期记忆工具](hy-memory.md)）均可按需显式装配；文件加载、授权与搜索后端由宿主提供。
+可通过 `builtin_names` 选择工作区、`emit_progress` 中途输出与上下文整理工具；默认全选。`finish_task` 始终必需，可继承 `FinishTaskTool` 自定义参数与钩子。通用 PDF 查看工具（`view_pdf`）、通用文件检索/候选查看工具（`search_files`、`view_file_candidates`）、内置 `agent_only` 自身历史回溯工具（`search_self_history`、`view_self_history`，可通过 `self_history_tools=True` 开启）以及通用外部认知记忆工具集（`agent_core.hy_memory.build_hy_memory_tools`，支持与 `agent_only` 双轨共存，详见[通用 hy-memory 长期记忆工具](hy-memory.md#记忆模式与双轨共存矩阵)）均可按需显式装配；文件加载、授权与搜索后端由宿主提供。
 
 ---
 
@@ -300,7 +300,7 @@ async with aclosing(agent.stream("任务", owner=user_id, tree_id=tree_id)) as e
         yield event.sse()  # 宿主框架设置 text/event-stream
 ```
 
-事件包括 `task.started`、`progress`、`message.delta`、`message.completed`、`task.completed`、`task.failed`、`task.cancelled`、`task.superseded`、`task.cached` 和索引延期时的 `memory.deferred`。其中 `progress` 载荷对应 `ToolProgress` 枚举（`thinking`、`online-search`、`external-expert`、`local-search`、`a2a`、`boardcast`、`recall`，其中 `recall` 专用于 `hy-memory` 长期记忆回忆检索，工具执行完毕后自动复位为默认 `thinking`）。每个实时流式事件均分配从 `1` 起严格单调递增的 `AgentEvent.sequence`；`event.sse()` 在 `sequence > 0` 时输出带标准 SSE 序号头的 `id: <seq>\nevent: <type>\ndata: <json>\n\n`（兼容默认 `sequence=0` 的旧格式）。
+事件包括 `task.started`、`progress`、`message.delta`、`message.completed`、`task.completed`、`task.failed`、`task.cancelled`、`task.superseded`、`task.cached` 和索引延期时的 `memory.deferred`。其中 `progress` 载荷对应 `ToolProgress` 枚举（`thinking`、`online-search`、`external-expert`、`local-search`、`a2a`、`boardcast`、`recall`，其中 `recall` 用于 `hy-memory` 长期记忆检索及内置 `agent_only` 自身历史回溯工具 `search_self_history` / `view_self_history`，工具执行完毕后自动复位为默认 `thinking`）。每个实时流式事件均分配从 `1` 起严格单调递增的 `AgentEvent.sequence`；`event.sse()` 在 `sequence > 0` 时输出带标准 SSE 序号头的 `id: <seq>\nevent: <type>\ndata: <json>\n\n`（兼容默认 `sequence=0` 的旧格式）。
 
 `message.delta` 是候选预览；只有 `message.completed` 的 `status=completed` 才确认提交，`interrupted` 不可保存成正式答案。`task.completed` 包含最终 `AgentResult`。带正文转换钩子或条件交付的工具自动关闭预览，等待最终验收后发布。
 
@@ -422,6 +422,7 @@ Agent 的 `session_capacity` 默认 100，`session_ttl_seconds` 默认 1800。�
 | `hooks` | 按声明顺序执行成功路径的业务钩子，可异步。末尾的展示钩子由基类安装。 |
 | `render_success(arguments, result, context)` | 从本次已确认结果生成普通工具的非空文本。可预期的失败在业务分支用 `self.failure(code, reason, required_action, mode=...)` 返回，默认按原因及下一步排版；需要业务格式时覆盖 `render_failure`。 |
 | `retry_guidance` | 可选，填写反复尝试同一方法后适合本工具的替代操作。省略使用库的通用建议。 |
+| `memory_indexable` | 默认 `True`；设为 `False` 时在 `agent_only` 自身历史回溯中排除出 `action_trace` 索引与回看展示（详见[索引范围与隐私排除](hy-memory.md#索引范围与隐私排除)）。 |
 
 `failure` 的 `mode` 默认是 `correctable`。已确认操作失败用 `failed`，权限或宿主生命周期要求终止用 `dependency`。外部写入无法确认时返回 `status="unknown"`，由库停止以避免重复写入。输出工具、可折叠工具和已有注册项可继续用 `RegisteredTool` 声明专用能力。计数与回执生命周期见[工具反馈渲染规范](../../standard/tool-feedback.md#重复调用失败时的指导)。
 
@@ -466,7 +467,7 @@ class RunQuery(BaseTool):
 
 - **事务一致提交**：`execute` 期间的 `put`/`delete` 仅暂存在单次工具调用内（读写句柄支持同调用读己所写）。只有工具最终返回 `status="succeeded"` 且 `journal.commit` 成功后，暂存变更才随 `after_commit` 落入权威 LRU；工具返回失败、抛出异常、被取消或业务钩子抛出 `ToolOperationFailed` 时均丢弃暂存，不污染缓存。
 - **LRU 与驱逐回调**：`get` 命中并提交后刷新最近使用顺序；超出 `capacity` 时淘汰最久未用条目并调用 `on_evict(key, value)`。作用域关闭时对剩余条目逐一触发 `on_evict`。
-- **`scope="task"`**：仅存活于单次任务执行，任务结束后立即清理（内置记忆检索工具 `search_memory` / `view_memory_query` 即使用 `scope="task"` 共享 `CachePool`，由 `AgentCore.run` 自动管理生命周期）。
+- **`scope="task"`**：仅存活于单次任务执行，任务结束后立即清理（内置记忆检索工具 `search_memory` / `view_memory_query` 与自身历史回溯工具 `search_self_history` / `view_self_history` 均使用 `scope="task"` 共享 `CachePool`，由 `AgentCore.run` 自动管理生命周期）。
 - **`scope="session"`**：由 `Agent` 按可信 `(owner, tree_id)` 隔离管理（受 `session_capacity` 有界 LRU 保护，任务运行期间自动钉住不驱逐）。在同树连续任务间复用，跨树、跨 `owner` 以及冻结分身（`restore(..., persist_new_nodes=False)` / `sessions.fork`）均完全隔离；会话释放、空闲 TTL 驱逐或 `Agent.close()` 时清理。
 
 ---

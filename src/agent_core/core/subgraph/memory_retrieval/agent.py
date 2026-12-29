@@ -19,13 +19,15 @@ def failure(code, message):
 
 
 async def run_memory_retrieval(request, *, search, generate, counter, generation, context_window,
-                               tool_template='', max_rounds=16, max_errors=3):
+                               tool_template='', max_rounds=16, max_errors=3, scope='all'):
     request = MemoryRetrievalRequest.model_validate(request)
-    session = MemoryRetrievalSession(request, search=search)
+    session = MemoryRetrievalSession(request, search=search, scope=scope)
     stamp = datetime.fromtimestamp(request.reference_time/1000, timezone(timedelta(hours=8))).isoformat()
-    prefix = [{'role':'system','content':build_memory_retrieval_prompt(tool_template)},
+    excluded_condition_fields = {'user_input'} if session.scope == 'agent_only' else {'action_trace'}
+    initial_conditions = session.conditions.model_dump(exclude=excluded_condition_fields)
+    prefix = [{'role':'system','content':build_memory_retrieval_prompt(tool_template, scope=session.scope)},
         {'role':'user','content':'参考时间（北京时间）：'+stamp+'\n检索需求：'+render_json(request.query)+
-            '\n初始查询条件：'+render_json(session.conditions.model_dump())}]
+            '\n初始查询条件：'+render_json(initial_conditions)}]
     registry = build_memory_retrieval_registry(session)
     tools = registry.definitions()
     for tool in tools:

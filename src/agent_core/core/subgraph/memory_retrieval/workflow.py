@@ -10,9 +10,9 @@ class State(TypedDict, total=False):
     result: MemoryRetrievalResult
 
 
-def build_memory_retrieval_subgraph(**options):
+def build_memory_retrieval_subgraph(*, scope='all', **options):
     async def retrieve(state):
-        return {'result':await run_memory_retrieval(state['request'], **options)}
+        return {'result':await run_memory_retrieval(state['request'], scope=scope, **options)}
     graph = StateGraph(State)
     graph.add_node('retrieve_memory', retrieve)
     graph.add_edge(START, 'retrieve_memory')

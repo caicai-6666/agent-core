@@ -17,14 +17,30 @@ from .core.workspace import empty_workspace
 from .core.subgraph.memory_retrieval import create_memory_cache_pool
 from .core.tool import BaseTool, ToolRegistry, FinishTaskTool, build_builtin_registrations
 from .core.tool.file_notes import FILE_NOTE_TOOL_NAMES, FileNoteTools
-from .core.tool.memory_search import build_memory_search_registration
-from .core.tool.memory_viewer import MemoryQueryViewer, build_memory_view_registration
+from .core.tool.memory_search import (
+    build_memory_search_registration,
+    build_self_history_search_registration,
+)
+from .core.tool.memory_viewer import (
+    MemoryQueryViewer,
+    build_memory_view_registration,
+    build_self_history_view_registration,
+)
 from .core.tool.hooks import FeedbackOnlyHook, normalize_tool_hooks
 from .core.tool.cache import SessionCacheScopes
 from .file_notes import FileNoteStore, create_file_note_cache_pool
 from .model.question_tree import new_tree_id
 from .tasks import DisplayRecorder, PersistentJournal, TaskRepository, _completed_display_data, validate_lease_seconds
-from .memory import BUILTIN_MEMORY_TOOL_NAMES, Memory, extract_tool_names, validate_memory_tool_exclusivity
+from .memory import (
+    ALL_BUILTIN_MEMORY_TOOL_NAMES,
+    BUILTIN_MEMORY_TOOL_NAMES,
+    Memory,
+    MemoryScope,
+    SELF_HISTORY_TOOL_NAMES,
+    extract_tool_names,
+    validate_memory_scope,
+    validate_memory_tool_exclusivity,
+)
 from .providers import Models, RuntimeSettings
 from .storage import StorageConflict
 from .output_stream import InteractionOutputStream
@@ -87,7 +103,8 @@ class AgentEvent(BaseModel):
 class Agent:
     def __init__(self, *, models: Models, storage=None, role: str, settings=None, options=None,
                  tools=(), tool_factory=None, builtin_names=None, finish_task=None,
-                 memory_tools=True, auto_index_memory: bool | None = None, reminder_tools=False,
+                 memory_tools=True, memory_scope: MemoryScope | None = None, self_history_tools: bool = False,
+                 auto_index_memory: bool | None = None, reminder_tools=False,
                  file_note_tools: bool = False, file_note_authorize=None,
                  guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
                  dynamic_context_provider: Callable[[], str | None | Awaitable[str | None]] | None = None,
@@ -99,14 +116,29 @@ class Agent:
             raise ValueError('workspace_retention 必须为 per_node 或 latest')
         if type(memory_tools) is not bool:
             raise ValueError('memory_tools 必须为布尔值')
+        if type(self_history_tools) is not bool:
+            raise ValueError('self_history_tools 必须为布尔值')
+        if memory_scope is not None:
+            memory_scope = validate_memory_scope(memory_scope)
+        if memory_tools and self_history_tools:
+            raise ValueError('memory_tools 与 self_history_tools 互斥，不能同时启用')
+        if self_history_tools and memory_scope == 'all':
+            raise ValueError("self_history_tools=True 与 memory_scope='all' 冲突；请使用 memory_scope='agent_only' 或留空 None")
+        if memory_tools and memory_scope == 'agent_only':
+            raise ValueError("memory_tools=True 与 memory_scope='agent_only' 冲突；如需仅检索自身历史言行，请改用 self_history_tools=True 并设 memory_tools=False")
+        effective_memory_scope: MemoryScope = (
+            memory_scope if memory_scope is not None else ('agent_only' if self_history_tools else 'all')
+        )
         self.auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         validate_memory_tool_exclusivity(
             use_builtin_memory=memory_tools,
             auto_index_memory=self.auto_index_memory is True,
             tool_names=extract_tool_names(tools),
+            memory_scope=effective_memory_scope,
+            use_self_history=self_history_tools,
         )
-        if (memory_tools or self.auto_index_memory is True) and models.embedding is None:
-            raise ValueError('启用内置记忆工具或 auto_index_memory=True 时必须提供 Models.embedding')
+        if (memory_tools or self_history_tools or self.auto_index_memory is True) and models.embedding is None:
+            raise ValueError('启用内置记忆工具、历史言行回溯工具或 auto_index_memory=True 时必须提供 Models.embedding')
         if type(file_note_tools) is not bool:
             raise ValueError('file_note_tools 必须为布尔值')
         if file_note_authorize is not None and not callable(file_note_authorize):
@@ -129,6 +161,8 @@ class Agent:
         self.builtin_names = set(builtin_names) if builtin_names is not None else None
         self.finish_task = finish_task or FinishTask()
         self.memory_tools = memory_tools
+        self.self_history_tools = self_history_tools
+        self.memory_scope: MemoryScope = effective_memory_scope
         self.cache_scopes = SessionCacheScopes(max_scopes=session_capacity)
         self.reminder_tools = reminder_tools
         self.file_note_tools = file_note_tools
@@ -171,7 +205,7 @@ class Agent:
                   supplemental='', publish=None, _events=None, _preview=False, _dispatch=None,
                   _repository=None, _control=None, _reminder_repository=None, _session_tools=(), _role=None,
                   _guidance_factory=_UNSET, _tool_hooks=_UNSET, _prompt_options: PromptOptions | None = None,
-                  _dynamic_context_provider=_UNSET, _auto_index_memory=_UNSET,
+                  _dynamic_context_provider=_UNSET, _auto_index_memory=_UNSET, _memory_scope=_UNSET,
                   created_at=None, advance_head: bool = True, _display=None, _event_sink=None,
                   _inbox_guard: SessionInboxGuard | None = None):
         if self._closed:
@@ -192,15 +226,27 @@ class Agent:
         managed = _role is not None
         custom = [tool for tool in _session_tools if not isinstance(tool, str)]
         selected = {tool for tool in _session_tools if isinstance(tool, str)}
-        use_memory = bool(selected & BUILTIN_MEMORY_TOOL_NAMES) if managed else self.memory_tools
+        use_legacy_memory = bool(selected & BUILTIN_MEMORY_TOOL_NAMES) if managed else self.memory_tools
+        use_self_history = bool(selected & SELF_HISTORY_TOOL_NAMES) if managed else self.self_history_tools
+        if _memory_scope is _UNSET:
+            if managed and use_self_history and not use_legacy_memory:
+                effective_memory_scope: MemoryScope = 'agent_only'
+            else:
+                effective_memory_scope = self.memory_scope
+        else:
+            effective_memory_scope = validate_memory_scope(_memory_scope)
         effective_auto_index = (
             self.auto_index_memory
             if _auto_index_memory is _UNSET
             else _validate_auto_index_memory(_auto_index_memory)
         )
-        should_index_memory = use_memory if effective_auto_index is None else effective_auto_index
-        if (use_memory or should_index_memory) and self.models.embedding is None:
-            raise ValueError('启用内置记忆工具或自动向量索引时必须提供 Models.embedding')
+        should_index_memory = (
+            (use_legacy_memory or use_self_history)
+            if effective_auto_index is None
+            else effective_auto_index
+        )
+        if (use_legacy_memory or use_self_history or should_index_memory) and self.models.embedding is None:
+            raise ValueError('启用内置记忆工具、历史言行回溯工具或自动向量索引时必须提供 Models.embedding')
         running = asyncio.current_task()
         self._running.add(running)
         journal = None
@@ -283,11 +329,11 @@ class Agent:
             context = await repository.context(task.parent_id)
             context = context.model_copy(update={'supplemental': supplemental or context.supplemental})
             request = request.model_copy(update={'created_at':task.created_at, 'context':context})
-            # 仅在启用内置记忆检索、开启自动索引，或非托管 tool_factory 可用 embedding 时构造 Memory；
+            # 仅在启用内置记忆检索、自身历史言行回溯、开启自动索引，或非托管 tool_factory 可用 embedding 时构造 Memory；
             # 关闭内置记忆时严禁实例化或触发任何 embedding 读写。
             memory = (
-                Memory(repository, self.models.embedding)
-                if (use_memory or should_index_memory or (self.tool_factory is not None and not managed and self.models.embedding is not None))
+                Memory(repository, self.models.embedding, scope=effective_memory_scope)
+                if (use_legacy_memory or use_self_history or should_index_memory or (self.tool_factory is not None and not managed and self.models.embedding is not None))
                 else None
             )
             # 新树接口按实例精确装配；旧 Agent 调用保留原有的默认工具集合。
@@ -356,10 +402,13 @@ class Agent:
                 entries.extend(attach_hooks(tool) for tool in custom)
             if self.tool_factory and not managed:
                 entries += [attach_hooks(tool) for tool in self.tool_factory(ToolContext(repository, journal, memory))]
+            all_tool_names = [entry.name for entry in entries] + sorted(selected & ALL_BUILTIN_MEMORY_TOOL_NAMES)
             validate_memory_tool_exclusivity(
-                use_builtin_memory=use_memory,
+                use_builtin_memory=use_legacy_memory,
                 auto_index_memory=should_index_memory,
-                tool_names=[entry.name for entry in entries],
+                tool_names=all_tool_names,
+                memory_scope=effective_memory_scope,
+                use_self_history=use_self_history,
             )
             effective_guidance = self.guidance_factory if _guidance_factory is _UNSET else _guidance_factory
             if effective_guidance is not None and not callable(effective_guidance):
@@ -414,7 +463,49 @@ class Agent:
                 prompt_builder=prompt_builder,
                 guidance_factory=effective_guidance,
                 include_workspace=use_workspace)
-            if use_memory:
+            # 非记忆工具（含 tool_factory 与收件箱工具）全部装配后再汇总排除集合，确保终态索引 100% 排除不可索引工具。
+            excluded_tools = core.registry.non_indexable_tool_names()
+            if use_legacy_memory:
+                excluded_tools = excluded_tools | (selected & BUILTIN_MEMORY_TOOL_NAMES if managed else BUILTIN_MEMORY_TOOL_NAMES)
+            if use_self_history:
+                excluded_tools = excluded_tools | (selected & SELF_HISTORY_TOOL_NAMES if managed else SELF_HISTORY_TOOL_NAMES)
+            if memory is not None:
+                memory = memory.with_excluded_tools(excluded_tools)
+            elif use_legacy_memory or use_self_history or should_index_memory:
+                memory = Memory(
+                    repository,
+                    self.models.embedding,
+                    scope=effective_memory_scope,
+                    excluded_tools=excluded_tools,
+                )
+            if use_self_history:
+                memory_cache_pool = create_memory_cache_pool(
+                    capacity=self.options.memory_cache_max_queries,
+                    scope='task',
+                )
+                memory_entries = [
+                    build_self_history_search_registration(
+                        search=partial(memory.search, parent_id=task.parent_id),
+                        reference_time=lambda: task.created_at,
+                        core=core,
+                        journal=lambda: journal,
+                        thinking_effort=thinking_effort,
+                        cache_pool=memory_cache_pool,
+                        page_size=self.options.memory_page_size,
+                    ),
+                    build_self_history_view_registration(
+                        MemoryQueryViewer(
+                            memory.reader(parent_id=task.parent_id),
+                            cache_pool=memory_cache_pool,
+                            page_size=self.options.memory_page_size,
+                            mode='agent_only',
+                            excluded_tools=excluded_tools,
+                        ),
+                    ),
+                ]
+                entries += [attach_hooks(tool) for tool in memory_entries if not managed or tool.name in selected]
+                core = core.with_registry(ToolRegistry(entries))
+            elif use_legacy_memory:
                 memory_cache_pool = create_memory_cache_pool(
                     capacity=self.options.memory_cache_max_queries,
                     scope='task',
@@ -434,6 +525,8 @@ class Agent:
                             memory.reader(parent_id=task.parent_id),
                             cache_pool=memory_cache_pool,
                             page_size=self.options.memory_page_size,
+                            mode='all',
+                            excluded_tools=excluded_tools,
                         ),
                     ),
                 ]
