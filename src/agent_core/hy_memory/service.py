@@ -68,6 +68,7 @@ _INTERNAL_SOURCE_SENTINELS: frozenset[str] = frozenset({
     'episode_capsule',
     'session_episode_rrf',
     'agent_work_archive',
+    'brain_work_archive',
     'user_profile',
 })
 _SDK_WHEN_LINE_RE = re.compile(
@@ -201,12 +202,15 @@ def _extract_episode_header_content(text: str) -> str:
 
 
 def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
-    """解析 `hy-memory` `same_series_timeline` 生成的 `Memory timeline:` 文本块并按由新至旧排序。"""
+    """解析 `hy-memory` `same_series_timeline` 生成的 `Memory timeline:` 文本块并按由新至旧排序。
+
+    兼容 `hy-memory` 原样拼接的未缩进多行/空行正文以及带 2/4 空格缩进的历史续行格式。
+    """
     raw = (text or '').strip()
     if not raw.startswith('Memory timeline:'):
         return ()
     lines = raw.splitlines()
-    if len(lines) < 2:
+    if len(lines) < 2 or lines[0] != 'Memory timeline:':
         return ()
 
     entries: list[MemoryTimelineEntry] = []
@@ -231,10 +235,7 @@ def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
                     break
                 if cur.startswith('- Memory:') or cur.startswith('- Current:'):
                     break
-                if cur.startswith('  '):
-                    body_lines.append(cur[2:])
-                else:
-                    return ()
+                body_lines.append(cur[2:] if cur.startswith('  ') else cur)
                 idx += 1
             content = '\n'.join(body_lines).strip()
             if not found_when or not content:
@@ -254,18 +255,21 @@ def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
                     found_when = True
                     idx += 1
                     break
-                if cur.startswith('- Memory:') or cur.startswith('- Current:'):
+                if (
+                    cur.startswith('- Memory:')
+                    or cur.startswith('- Current:')
+                    or (cur.startswith('  ') and cur.strip() == 'History:')
+                ):
                     break
-                if cur.startswith('  '):
-                    cur_lines.append(cur[2:])
-                else:
-                    return ()
+                cur_lines.append(cur[2:] if cur.startswith('  ') else cur)
                 idx += 1
             cur_content = '\n'.join(cur_lines).strip()
             if not found_when or not cur_content:
                 return ()
+            while idx < total and not lines[idx].strip():
+                idx += 1
             history_steps: list[MemoryEvolutionStep] = []
-            if idx < total and lines[idx].strip() == 'History:' and lines[idx].startswith('  '):
+            if idx < total and lines[idx].startswith('  ') and lines[idx].strip() == 'History:':
                 idx += 1
                 while idx < total:
                     h_line = lines[idx]
@@ -284,12 +288,13 @@ def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
                                 h_found_when = True
                                 idx += 1
                                 break
-                            if sub.startswith('  - ') or sub.startswith('- Memory:') or sub.startswith('- Current:'):
+                            if (
+                                sub.startswith('  - ')
+                                or sub.startswith('- Memory:')
+                                or sub.startswith('- Current:')
+                            ):
                                 break
-                            if sub.startswith('    '):
-                                h_body.append(sub[4:])
-                            else:
-                                return ()
+                            h_body.append(sub[4:] if sub.startswith('    ') else sub)
                             idx += 1
                         h_text = '\n'.join(h_body).strip()
                         if not h_found_when or not h_text:
@@ -298,6 +303,8 @@ def _parse_sdk_timeline_content(text: str) -> tuple[MemoryTimelineEntry, ...]:
                         continue
                     if h_line.startswith('- Memory:') or h_line.startswith('- Current:'):
                         break
+                    return ()
+                if not history_steps:
                     return ()
             sorted_history = _sort_desc_by_time(history_steps, lambda s: s.memory_at or s.created_at)
             chain = (
@@ -409,6 +416,9 @@ def _extract_meta_category_and_tags(
     raw_meta: Any,
     fallback_source: Any = None,
     raw_tags: Any = None,
+    *,
+    allow_source_fallback: bool = True,
+    extra_ignored_sources: Collection[str] = (),
 ) -> tuple[str, tuple[str, ...]]:
     entries: list[dict[str, Any]] = []
     if isinstance(raw_meta, dict):
@@ -436,9 +446,9 @@ def _extract_meta_category_and_tags(
             if text and text not in seen_tags:
                 seen_tags.add(text)
                 tags.append(text)
-    if not category and isinstance(fallback_source, str) and fallback_source.strip():
+    if allow_source_fallback and not category and isinstance(fallback_source, str) and fallback_source.strip():
         src = fallback_source.strip()
-        if src not in _INTERNAL_SOURCE_SENTINELS:
+        if src not in _INTERNAL_SOURCE_SENTINELS and src not in extra_ignored_sources:
             category = src
     return category, tuple(tags)
 
@@ -957,19 +967,22 @@ class HyMemoryService(HyMemoryStore):
         *,
         channel: Literal['schema', 'normal', 'proactive', 'working_experience', 'working_fact', 'mixed'],
     ) -> MemoryRecallItem:
+        is_working_experience = channel == 'working_experience'
+        is_working_fact = channel == 'working_fact'
+        is_working = is_working_experience or is_working_fact
+        # 工作记忆的 source 仅表示归档写入来源，不得回落展示为业务分类。
         category, tags = _extract_meta_category_and_tags(
             entry.get('meta'),
             entry.get('source'),
             raw_tags=entry.get('tags'),
+            allow_source_fallback=not is_working,
+            extra_ignored_sources=(self._work_archive_source,),
         )
         score = _extract_recall_score(entry)
         created_at = _parse_timestamp(
             _first_present(entry.get('created_at'), entry.get('gmt_created'), entry.get('updated_at'))
         )
         memory_at = _parse_timestamp(entry.get('memory_at'))
-        is_working_experience = channel == 'working_experience'
-        is_working_fact = channel == 'working_fact'
-        is_working = is_working_experience or is_working_fact
         raw_content = str(entry.get('content') or '')
 
         evolution_chain: tuple[MemoryEvolutionStep, ...] = ()
@@ -1007,6 +1020,9 @@ class HyMemoryService(HyMemoryStore):
         else:
             evolution_chain = _parse_evolution_chain(entry.get('evolution_chain'))
             capsule_memories = _parse_capsule_memories(entry.get('capsule_memories'))
+            is_composite_raw = raw_content.lstrip().startswith(
+                ('Memory timeline:', 'Related memories:', 'Matched memories:')
+            )
             if not capsule_memories and raw_content.lstrip().startswith('Memory timeline:'):
                 timeline_entries = _parse_sdk_timeline_content(raw_content)
 
@@ -1014,16 +1030,19 @@ class HyMemoryService(HyMemoryStore):
                 content = _extract_episode_header_content(raw_content)
             elif timeline_entries:
                 content = timeline_entries[0].content
+            elif is_composite_raw:
+                # 无法结构化解析的复合块即便并存顶层演变链，也必须无损保留原始正文。
+                content = raw_content.strip()
             elif evolution_chain:
                 content = evolution_chain[0].content
             else:
                 content = _strip_sdk_plain_wrapper(raw_content)
 
             if memory_at is None:
-                if evolution_chain and evolution_chain[0].memory_at is not None:
-                    memory_at = evolution_chain[0].memory_at
-                elif timeline_entries and timeline_entries[0].memory_at is not None:
+                if timeline_entries and timeline_entries[0].memory_at is not None:
                     memory_at = timeline_entries[0].memory_at
+                elif evolution_chain and evolution_chain[0].memory_at is not None:
+                    memory_at = evolution_chain[0].memory_at
 
         return MemoryRecallItem(
             memory_id=_extract_memory_id(entry),
@@ -1106,10 +1125,13 @@ class HyMemoryService(HyMemoryStore):
                 kind = 'working_experience'
             else:
                 kind = 'cognition'
+            is_working = kind in ('working_experience', 'working_fact')
             cat, tags = _extract_meta_category_and_tags(
                 entry.get('meta'),
                 entry.get('source'),
                 raw_tags=entry.get('tags'),
+                allow_source_fallback=not is_working,
+                extra_ignored_sources=(self._work_archive_source,),
             )
             updated = _parse_timestamp(
                 _first_present(

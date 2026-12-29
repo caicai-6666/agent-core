@@ -1001,29 +1001,54 @@ def _render_recall_item(
             if not isinstance(entry, Mapping):
                 continue
             entry_time = _format_step_time(entry)
-            entry_text = _sanitize_inline(str(entry.get('content') or ''))
+            raw_entry_text = str(entry.get('content') or '')
             history_suffix = _render_recall_history_suffix(entry.get('evolution_chain'))
-            lines.append(f'     - `{entry_time}`：{entry_text}{history_suffix}')
+            if '\n' in raw_entry_text:
+                lines.append(f'     - `{entry_time}`：')
+                lines.extend(_render_indented_fenced_block(raw_entry_text, '       '))
+                if history_suffix:
+                    lines.append(f'       {history_suffix}')
+            else:
+                lines.append(f'     - `{entry_time}`：{_sanitize_inline(raw_entry_text)}{history_suffix}')
         if len(timeline_entries) > _MAX_TIMELINE_ENTRIES_DISPLAY:
             lines.append(f'     - （更早 {len(timeline_entries) - _MAX_TIMELINE_ENTRIES_DISPLAY} 条同系列记录已略）')
+        top_speculate = _sanitize_inline(str(item.get('speculate') or ''))
+        if top_speculate:
+            lines.append(f'   - **推断备注**（系统推测，非明确原话）：{top_speculate}')
         return lines
 
     evolution_chain = item.get('evolution_chain') or []
     if isinstance(evolution_chain, list) and evolution_chain:
         current_step = evolution_chain[0] if isinstance(evolution_chain[0], Mapping) else {}
-        current_text = str(current_step.get('content') or content or '')
+        stripped_content = content.lstrip()
+        is_unparsed_composite = stripped_content.startswith(
+            ('Memory timeline:', 'Related memories:', 'Matched memories:')
+        )
+        is_timeline_composite = stripped_content.startswith('Memory timeline:')
+        current_text = content if is_unparsed_composite else str(current_step.get('content') or content or '')
         meta_parts = []
-        layer_label = _layer_label_for_channel(item.get('layer') or current_step.get('layer'), item_channel)
-        if layer_label:
-            meta_parts.append(layer_label)
+        if is_unparsed_composite:
+            meta_parts.append('同系列时间线' if is_timeline_composite else '关联记忆集合')
+        else:
+            layer_label = _layer_label_for_channel(item.get('layer') or current_step.get('layer'), item_channel)
+            if layer_label:
+                meta_parts.append(layer_label)
         if len(evolution_chain) > 1:
             meta_parts.append('有演变')
         meta_parts.extend([f'相关度 {score:.2f}', time_tag])
         _append_owner(meta_parts, item.get('owner'))
         _append_category_and_tags(meta_parts, item, category_labels)
+        if is_unparsed_composite:
+            heading = (
+                '   - **同系列时间线（原始保留）**：'
+                if is_timeline_composite
+                else '   - **关联记忆集合（原始保留）**：'
+            )
+        else:
+            heading = '   - **当前有效**：'
         lines = [
             f'{idx}. `memory_id={mem_id}`（{" · ".join(meta_parts)}）',
-            '   - **当前有效**：',
+            heading,
             *_render_indented_fenced_block(current_text, '     '),
         ]
         history = evolution_chain[1:]
