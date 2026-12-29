@@ -1,12 +1,17 @@
 """历史资料独立包络；任务 ID 用于记忆定位，不注入其他工程标识或私有推理。"""
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from datetime import timedelta, timezone
 import re
 from typing import Literal
 from ...context_rendering.block import text_block as render_text_block
 from ...context_rendering.attachment import render_attachments
 from ...native_messages import messages_from_exchanges, history_native_messages, native_trace_entries
-from ....memory import extract_action_traces, task_non_indexable_tools
+from ....memory import (
+    ActionTracePublicField,
+    extract_action_traces,
+    normalize_action_trace_fields,
+    task_non_indexable_tools,
+)
 
 STATUSES = {'complete': '正常完成', 'cancelled': '用户终止', 'superseded': '用户调整方向', 'failed': '执行失败'}
 _CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -47,9 +52,11 @@ def render_memory_page(
     start_rank,
     mode: Literal['all', 'agent_only'] = 'all',
     excluded_tools: Collection[str] = (),
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
 ):
     if mode not in ('all', 'agent_only'):
         raise ValueError(f"不支持的记忆页面渲染模式：{mode!r}，仅支持 'all' 或 'agent_only'。")
+    normalized_action_trace_fields = normalize_action_trace_fields(action_trace_fields)
     if mode == 'agent_only':
         lines = [
             '════════════ 历史言行回溯结果 ════════════',
@@ -69,8 +76,12 @@ def render_memory_page(
             trigger_summary = _summarize_trigger_question(content.question or '')
             if trigger_summary:
                 lines += ['', '### 当轮触发摘要', render_text_block(trigger_summary)]
-            # 自身历史模式仅展示脱敏且排除非索引工具后的动作摘要，绝不渲染原始 exchanges。
-            traces = extract_action_traces(node, excluded_tools=excluded_tools)
+            # 自身历史模式仅展示收窄且排除非索引工具后的公开动作摘要，绝不渲染原始 exchanges。
+            traces = extract_action_traces(
+                node,
+                excluded_tools=excluded_tools,
+                action_trace_fields=normalized_action_trace_fields,
+            )
             if traces:
                 lines += ['', '### 历史公开动作摘要', render_text_block('\n'.join(f'- {summary}' for _, summary in traces))]
             if node.status != 'cancelled':

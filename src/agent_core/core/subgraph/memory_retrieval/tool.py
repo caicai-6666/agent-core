@@ -74,8 +74,10 @@ class SetFinalOutputQueryArguments(RetrievalModel):
 
 
 class SetActionTraceQueryArguments(RetrievalModel):
-    """设置历史公开动作摘要的检索文本，查找助手曾调用的公开工具、简短参数摘要及执行结果摘要。替换原查询；null取消该字段。"""
-    query: QueryText | None = Field(description='描述希望找回的历史公开工具动作、关键对象或执行结果摘要，保留动作类型、对象及成功或失败状态；不检索内部思考、敏感参数或被排除的辅助工具。非空文本启用该字段检索，null取消。')
+    """设置历史公开动作摘要的检索文本，仅查找助手曾调用过的公开工具名称、执行状态（成功或失败）及明确声明的有限公开字段；不包含任意参数正文、结果原文、错误原文、内部思考或被排除的辅助工具。替换原查询；null取消该字段。"""
+    query: QueryText | None = Field(
+        description='描述希望找回的历史公开工具名称、执行状态（成功或失败）及明确声明的有限公开字段；不检索任意参数正文、结果原文、错误原文、内部思考或被排除的辅助工具。非空文本启用该字段检索，null取消。',
+    )
 
 
 class ExecuteQueryArguments(RetrievalModel):

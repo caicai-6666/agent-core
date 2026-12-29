@@ -1,6 +1,6 @@
 """按引用查看记忆查询结果，正文可折叠；结果集从 CachePool 读取，签名防止资源、页码或会话串用。"""
 import asyncio
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 import hashlib
 import hmac
@@ -10,6 +10,7 @@ from textwrap import dedent
 from typing import Literal
 from uuid import uuid4
 from pydantic import Field
+from ...memory import ActionTracePublicField, action_trace_policy_tag, normalize_action_trace_fields
 from ..subgraph.memory_retrieval.pool import (
     DEFAULT_MEMORY_CACHE_POOL,
     MemoryQueryEntry,
@@ -110,6 +111,7 @@ class MemoryQueryViewer:
         page_size: int = 3,
         mode: Literal['all', 'agent_only'] = 'all',
         excluded_tools: Collection[str] = (),
+        action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
     ):
         if not callable(reader):
             raise TypeError('reader 必须可调用')
@@ -124,6 +126,9 @@ class MemoryQueryViewer:
         self.page_size = page_size
         self.mode: Literal['all', 'agent_only'] = mode
         self.excluded_tools = _normalize_excluded_tools(excluded_tools)
+        self.action_trace_fields = normalize_action_trace_fields(action_trace_fields)
+        # 仅自身历史模式启用公开动作摘要策略指纹校验；旧版 all 模式保持空串向后兼容。
+        self._policy_tag: str = action_trace_policy_tag(self.action_trace_fields) if mode == 'agent_only' else ''
         self._key = secrets.token_bytes(32)
         # 仅保留已提交的精确页面引用及其对应结果集对象；页面正文永不缓存。
         self.issued: dict[str, MemoryQueryEntry] = {}
@@ -134,7 +139,11 @@ class MemoryQueryViewer:
         return 'self-history-query:' if self.mode == 'agent_only' else 'memory-query:'
 
     def _sign(self, resource: str, locator: str, nonce: str) -> str:
-        return hmac.new(self._key, f'{resource}\n{locator}\n{nonce}'.encode(), hashlib.sha256).hexdigest()
+        return hmac.new(
+            self._key,
+            f'{resource}\n{locator}\n{nonce}\n{self._policy_tag}'.encode(),
+            hashlib.sha256,
+        ).hexdigest()
 
     def _prune_closed(self) -> None:
         stale = [display_id for display_id, entry in self.issued.items() if entry.closed]
@@ -176,6 +185,7 @@ class MemoryQueryViewer:
             start_rank=start + 1,
             mode=self.mode,
             excluded_tools=self.excluded_tools,
+            action_trace_fields=self.action_trace_fields,
         )
         metadata = {
             'query_id': entry.query_id,
@@ -198,6 +208,11 @@ class MemoryQueryViewer:
                         '请重新回溯并使用返回的完整查询 ID，不复用其他任务或已失效的查询 ID。'
                         if is_self_history
                         else '请重新查找并使用返回的完整查询 ID，不复用其他任务或已失效的查询 ID。',
+                    )
+                if is_self_history and entry.policy_tag != self._policy_tag:
+                    raise MemoryQueryViewRejected(
+                        '查询结果已随公开动作摘要策略更新失效，未读取页面，页码未推进。',
+                        '请重新回溯历史记录并使用新返回的查询 ID 查看。',
                     )
                 target = entry.current_page + 1 if page is None else page
                 metadata, _ = await self._read_page(entry, target)
@@ -281,6 +296,9 @@ class MemoryQueryViewer:
         if entry is None or entry.closed or entry.query_id != query_id:
             if entry is not None and entry.closed:
                 self.issued.pop(reference.display_id, None)
+            raise ToolPageUnavailable(unavailable_msg)
+        if is_self_history and entry.policy_tag != self._policy_tag:
+            self.issued.pop(reference.display_id, None)
             raise ToolPageUnavailable(unavailable_msg)
         try:
             async with self._lock:
@@ -399,9 +417,13 @@ def build_self_history_view_registration(
     cache_pool: CachePool[MemoryQueryEntry] = DEFAULT_MEMORY_CACHE_POOL,
     page_size: int = 3,
     excluded_tools: Collection[str] = (),
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
 ) -> RegisteredTool:
     """构建助手自身历史言行分页查看工具；与 search_self_history 共享同一 CachePool。"""
     normalized_excluded = _normalize_excluded_tools(excluded_tools)
+    normalized_action_trace_fields = (
+        normalize_action_trace_fields(action_trace_fields) if action_trace_fields is not None else None
+    )
     if viewer is None:
         if reader is None:
             raise ValueError('必须提供 viewer 或 reader')
@@ -411,6 +433,7 @@ def build_self_history_view_registration(
             page_size=page_size,
             mode='agent_only',
             excluded_tools=normalized_excluded,
+            action_trace_fields=normalized_action_trace_fields,
         )
     else:
         if cache_pool is not DEFAULT_MEMORY_CACHE_POOL and viewer.cache_pool is not cache_pool:
@@ -419,6 +442,8 @@ def build_self_history_view_registration(
             raise ValueError("view_self_history 必须使用 mode='agent_only' 的 MemoryQueryViewer")
         if normalized_excluded and viewer.excluded_tools != normalized_excluded:
             raise ValueError('传入的 excluded_tools 与 viewer.excluded_tools 不一致')
+        if normalized_action_trace_fields is not None and viewer.action_trace_fields != normalized_action_trace_fields:
+            raise ValueError('传入的 action_trace_fields 与 viewer.action_trace_fields 不一致')
     return RegisteredTool(
         'view_self_history',
         ViewSelfHistoryArguments.__doc__ + f'每页最多{viewer.page_size}条。',

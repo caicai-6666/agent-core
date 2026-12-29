@@ -10,7 +10,7 @@
 
 - **按需导入**：顶层包 `agent_core.__init__` 不主动导入 `agent_core.hy_memory` 或 `hy-memory` 三方库；未启用时不要求安装可选依赖。
 - **独立 extra**：安装 `agent-core[hy-memory]` 即可独立使用（`agent-core[brain-memory]` 与 `agent-core[brain]` 继续保留兼容，包含同一依赖）。
-- **按模式控制内置向量开销**：**仅 `hy-memory` 模式**（未选入内置记忆或自身历史回溯工具，且 `memory_tools=False`、`auto_index_memory=False`）不会触发内置 `Memory.index_task`、`embed(...)` 请求或内置 `memory` 表写入，`Models.embedding` 可直接传 `None`。启用**双轨共存**时，内置任务树仅按 `agent_only` 索引助手自身公开言行与脱敏动作摘要，与 `hy-memory` 共用 `Models.embedding`。
+- **按模式控制内置向量开销**：**仅 `hy-memory` 模式**（未选入内置记忆或自身历史回溯工具，且 `memory_tools=False`、`auto_index_memory=False`）不会触发内置 `Memory.index_task`、`embed(...)` 请求或内置 `memory` 表写入，`Models.embedding` 可直接传 `None`。启用**双轨共存**时，内置任务树仅按 `agent_only` 索引助手自身公开言行与精简公开动作摘要，与 `hy-memory` 共用 `Models.embedding`。
 
 ---
 
@@ -39,14 +39,27 @@
 
 `memory_scope='agent_only'` 的内置任务树索引与回看遵循以下规则：
 
-- **不索引 `user_input`**：仅跳过用户输入向量化，避免与 `hy-memory` 争抢“用户说了什么”并节省向量开销。
-- **索引范围与 `action_trace` 脱敏**：索引 `intermediate_output`、`final_output` 与脱敏后的 `action_trace`（公开工具动作摘要，单任务最多 24 条、整条不超过 500 字）。默认排除 `thinking` 思考内容，以及 `finish_task`、`emit_progress`、全部记忆检索工具（含 `search_memory`/`view_memory_query`/`search_self_history`/`view_self_history` 与 `hy-memory` 检索工具）和 `workspace_*`、`compact_context`、`read_inbox_messages` 等内部维护工具。脱敏策略覆盖三类高风险内容并保护普通文本：
-  - 敏感凭据键名（如 `password`、`passwd`、`secret`、`token`、`api_key`、`apikey`、`authorization`、`credential`、`private_key`、`access_key`）的值替换为 `<已脱敏>`；
-  - RFC 2397 `data:` URL（含可选 MIME 类型、`charset` 等参数与带引号参数值、真实或字面量多行换行、标准/URL-safe 与百分号编码负载）、显式 Base64 键（`base64` / `b64`，含 44 字符 PNG 头）及二进制字段（`bytes` / `binary` / `blob`，解码确认为二进制时）、76 列 / 64 列 MIME 多行换行 Base64、常见短二进制魔数头、`<80` 字符原始二进制 Base64 解码识别及连续 ≥80 字符疑似 Base64 串（含 URL 查询参数值与 `key=<b64>` 形式）替换为 `<已省略二进制内容>`，同时保留普通中英文文本、网址、路径、日期与各类标识；
-  - 嵌套或双重编码 JSON 中的 `reasoning` / `thinking` / `reasoning_content` 等思考字段（排除 `enable_thinking`、`thinking_effort` 等控制参数）替换为 `<已省略思考内容>`。
+- **不索引 `user_input`**：仅跳过用户输入向量化，避免与 `hy-memory` 争抢“用户说了什么”并节省向量开销；继续保留公开中途汇报（`intermediate_output`）、最终答复（`final_output`）以及旧版 `scope='all'` 全量兼容。
+- **`action_trace` 来源收窄（默认零自由文本）**：索引 `intermediate_output`、`final_output` 与 `action_trace`（公开工具动作摘要）。默认排除 `thinking` 思考内容，以及 `finish_task`、`emit_progress`、全部记忆检索工具（含 `search_memory`/`view_memory_query`/`search_self_history`/`view_self_history` 与 `hy-memory` 检索工具）和 `workspace_*`、`compact_context`、`read_inbox_messages` 等内部维护工具。默认只记录**公开工具名与执行状态（成功/失败）**，格式为 `调用工具 <name>（状态：成功/失败）`；任意参数、结果正文、错误原文与嵌套文本默认完全省略，从来源阻断二进制/Base64、思考内容与敏感文本外泄，不依赖启发式正文清洗。
+- **受控业务语义扩展（`ActionTracePublicField`）**：需要为特定公开工具补充额外业务语义时，仅支持通过显式声明且强类型校验的 `ActionTracePublicField`（从 `agent_core` / `agent_core.memory` 导出，透传至 `extract_action_traces`、`public_sources`、`Memory`、`render_memory_page`、`MemoryQueryViewer`、`build_self_history_search_registration`、`build_self_history_view_registration`）。仅允许提取顶层标量有限公开值，支持三类受控类型：`'enum'`（白名单枚举）、`'count'`（受界非负整数，排除布尔）与 `'bool'`（布尔），每工具最多声明 6 项，严禁自由文本。
 - **工具级隐私排除与跨重启持久化**：`RegisteredTool.memory_indexable: bool = True`（及 `BaseTool.memory_indexable: bool = True`）。设为 `False` 的工具（如静默小纸条或隐私内部工具）会从 `ToolRegistry.non_indexable_tool_names()` 收集并持久化写入 `Task.non_indexable_tools`（即使任务执行当时关闭自动索引也会记录；历史无该字段的旧任务向后兼容可读）。重启、更换工具或重建索引时，`action_trace` 索引与两种查看器（`view_self_history` 和 `view_memory_query`）均会合并该持久排除集合与当前注册表排除集合，确保隐私工具内容不会在后续回看或重建中泄漏。
-- **存储分区与缓存指纹隔离**：默认 `scope='all'` 且无自定义排除工具时沿用既有 `field` / `source_id` 与缓存键；配置自定义排除工具集合时，`Memory` 在底层存储 `field` / `source_id` 上使用 `action_trace:<16位哈希>` 独立分区（零 Schema 改动，SQLite 与 MySQL 均在 ranking 截断前完成分区隔离），并在缓存键及 `marker` 中纳入 `scope` 与排序后的被排除工具集合哈希。切换排除配置不会互相挤占 top-50 名额，也可无损切回旧配置或 `scope='all'`。
-- **精简背景回看渲染**：`view_self_history` 仅按 `extract_action_traces` 渲染 `### 历史公开动作摘要`（不展示原始 `exchanges` 参数或结果 JSON），保留单行截断（≤200 字）的 `### 当轮触发摘要` 作为上下文背景，并继续遵守终态语义展示 `### 历史中途汇报` 与 `### 历史最终答复`。
+- **策略存储分区、缓存标记与回看缓存隔离**：
+  - **独立存储分区**：新策略在底层存储 `memory` 表上始终将 `action_trace` 写入独立策略分区 `action_trace:p2:<16位哈希>`（及对应 `source_id` 前缀，满足 MySQL `VARCHAR(64)` / `VARCHAR(255)`，零 Schema 改动；SQLite 与 MySQL 均在 ranking 截断前完成分区隔离）。`user_input`、`intermediate_output`、`final_output` 与旧版 `scope='all'` 保持原有 `field` / `source_id` 不变。
+  - **索引缓存指纹**：`Memory.index_task` 在 `scope='agent_only'` 下的缓存键与 `marker` 均纳入新动作摘要策略指纹（`action_trace_policy`，连同 `scope` 与排除工具集合）；升级后不会命中旧版本遗留缓存标记，重新索引与重启均不会复用旧正文（`scope='all'` 且无自定义/任务级排除工具时继续沿用既有缓存键）。
+  - **回看缓存与页面签名**：`MemoryQueryEntry` 新增 `policy_tag` 字段，`search_self_history` 写入当前策略标签，`MemoryQueryViewer`（`mode='agent_only'`）将策略标签纳入页面签名并在 `view` / `resolve_page` 校验匹配，旧策略遗留缓存条目与页面引用均被拒绝；`mode='all'` 保持向后兼容。
+- **精简背景回看渲染**：`view_self_history` 仅按 `extract_action_traces`（遵循默认零自由文本与显式 `ActionTracePublicField` 策略）渲染 `### 历史公开动作摘要`（不展示原始 `exchanges` 参数或结果 JSON），保留单行截断（≤200 字）的 `### 当轮触发摘要` 作为上下文背景，并继续遵守终态语义展示 `### 历史中途汇报` 与 `### 历史最终答复`。
+
+### 历史动作索引升级隔离与离线清理
+
+升级至本版本后，新策略通过独立 `action_trace:p2:<16位哈希>` 分区、纳入 `action_trace_policy` 的新缓存标记与回看策略标签（`policy_tag`），自动与旧动作索引完全隔离；新检索、重索引与回看均不会读取或复用旧正文。
+
+> **运行时不自动删库：** 库本身**不会**在运行时自动删除数据库中的历史记录，也不触碰权威 `task:*` 数据。
+
+若下游业务此前曾使用受影响版本并开启过 `memory_scope='agent_only'`，且希望从磁盘物理清理遗留的旧动作索引记录，可在做好备份后通过离线维护窗口执行清理：
+
+1. 清理 `memory` 表中非新策略分区的历史动作行（`field = 'action_trace'` 或 `field LIKE 'action_trace:%' AND field NOT LIKE 'action_trace:p2:%'`）；使用 SQLite 时须同时同步重建或清理对应的 `memory_fts` 索引；
+2. 清理 `records` 表中不含新策略标记（`action_trace_policy`）的旧 `embedding:*` 缓存记录（后续检索或重索引将按新策略自动重建缓存标记）；
+3. 无需改动 `task:*`、`tree` 或用户长期记忆数据。
 
 ### 自身历史回溯工具与免词回看
 

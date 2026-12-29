@@ -3,6 +3,9 @@ from .agent import Agent, AgentEvent, FinishTask, ToolContext
 from .memory import (
     ALL_BUILTIN_MEMORY_TOOL_NAMES,
     BUILTIN_MEMORY_TOOL_NAMES,
+    ActionTraceFieldKind,
+    ActionTraceFieldSource,
+    ActionTracePublicField,
     MemoryScope,
     SELF_HISTORY_TOOL_NAMES,
 )

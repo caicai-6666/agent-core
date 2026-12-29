@@ -6,11 +6,12 @@ from ...tool.cache import CachePool, CacheScopeKind
 
 @dataclass
 class MemoryQueryEntry:
-    """存入 CachePool 的记忆检索结果集；只保存有序任务引用与翻页游标，不缓存历史正文。"""
+    """存入 CachePool 的记忆检索结果集；只保存有序任务引用、策略指纹与翻页游标，不缓存历史正文。"""
     query_id: str
     items: tuple[str, ...]
     current_page: int = 0
     closed: bool = False
+    policy_tag: str = ''
 
     def close(self) -> None:
         """在缓存驱逐或作用域关闭时标记失效，阻断旧页面引用继续解析。"""

@@ -1,11 +1,11 @@
 """权威父链、统一公开记忆、向量索引刷新和召回回查。"""
-import base64
-import binascii
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import json
 import re
+from types import MappingProxyType
 from typing import Literal
 from .vectors import normalize_vector
 from .storage import MemoryDocument
@@ -13,6 +13,11 @@ from .core.subgraph.memory_retrieval.schema import RankedTask
 from .core.native_messages import history_native_messages, messages_from_exchanges
 
 MemoryScope = Literal['all', 'agent_only']
+ActionTraceFieldSource = Literal['argument', 'result']
+ActionTraceFieldKind = Literal['enum', 'count', 'bool']
+
+# 仅用于内部存储分区与索引缓存键隔离，严禁注入模型可见提示词、消息或工具反馈。
+ACTION_TRACE_POLICY_ID = 'narrow_v1'
 
 BUILTIN_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({'search_memory', 'view_memory_query'})
 SELF_HISTORY_TOOL_NAMES: frozenset[str] = frozenset({'search_self_history', 'view_self_history'})
@@ -48,81 +53,150 @@ DEFAULT_ACTION_TRACE_EXCLUDED_TOOLS: frozenset[str] = frozenset({
 _ALL_QUERY_FIELDS: frozenset[str] = frozenset({'user_input', 'intermediate_output', 'final_output'})
 _AGENT_ONLY_QUERY_FIELDS: frozenset[str] = frozenset({'intermediate_output', 'final_output', 'action_trace'})
 _MAX_ACTION_TRACES_PER_TASK = 24
-_MAX_ARG_KEYS = 6
-_MAX_ARG_VALUE_LEN = 80
-_MAX_ARG_SUMMARY_LEN = 200
-_MAX_RESULT_SUMMARY_LEN = 240
+_MAX_TOOL_NAME_LEN = 128
 _MAX_TRACE_SUMMARY_LEN = 500
-_SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
-    'password',
-    'passwd',
-    'secret',
-    'token',
-    'api_key',
-    'apikey',
-    'authorization',
-    'credential',
-    'private_key',
-    'access_key',
-)
-_REASONING_EXACT_KEYS: frozenset[str] = frozenset({
-    'reasoning',
-    'thinking',
-    'reasoning_content',
-    'thinking_content',
-    'thought',
-    'thoughts',
-    'chain_of_thought',
-    'internal_reasoning',
-    'internal_thinking',
-    'reasoning_trace',
-    'thinking_trace',
-    'scratchpad',
-})
-_REASONING_EXCLUDED_KEYS: frozenset[str] = frozenset({
-    'enable_thinking',
-    'thinking_effort',
-})
-_CAMEL_BOUNDARY_1_RE = re.compile(r'([A-Z]+)([A-Z][a-z])')
-_CAMEL_BOUNDARY_2_RE = re.compile(r'([a-z0-9])([A-Z])')
-_BASE64_KEY_RE = re.compile(r'(?:^|[^a-z0-9])b64(?:$|[^a-z0-9])|b64_?json')
-_REASONING_KEY_RE = re.compile(r'(?:^|[_-])(?:reasoning|thinking)(?:$|[_-])')
-_CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_MAX_PUBLIC_FIELDS_PER_TOOL = 6
+_MAX_FIELD_NAME_LEN = 64
+_MAX_LABEL_LEN = 32
+_MAX_ENUM_VALUES = 64
+_MAX_ENUM_VALUE_LEN = 32
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
 _WHITESPACE_RE = re.compile(r'\s+')
-_DATA_URL_BASE64_RE = re.compile(
-    r'data:'
-    r'(?:[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+)?'
-    r'(?:;[ \t]*[A-Za-z0-9!#$&^_.+-]+=(?:[^;,\s"\']+|"[^"]*"))*'
-    r';[ \t]*base64,'
-    r'(?:[A-Za-z0-9+/=_-]|%[0-9A-Fa-f]{2})+'
-    r'(?:(?:\r?\n|(?:\\r)?\\n)(?:[A-Za-z0-9+/=_-]|%[0-9A-Fa-f]{2})+)*',
-    re.IGNORECASE,
-)
-_MIME_BASE64_RE = re.compile(
-    r'(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{60,76}(?:\r?\n|(?:\\r)?\\n))+[A-Za-z0-9+/=]{1,76}(?:\r?\n|(?:\\r)?\\n)?(?![A-Za-z0-9+/=_-])'
-)
-_MIME_NEWLINE_RE = re.compile(r'(?:\\r)?\\n|\r?\n')
-_SHORT_BINARY_BASE64_RE = re.compile(
-    r'(?<![A-Za-z0-9])(?:iVBORw0KGgo|/9j/4AAQ|R0lGODlh|R0lGODdh|JVBERi0|UEsDB)[A-Za-z0-9+/=_-]{16,}'
-)
-_HEX_LIKE_RE = re.compile(r'^[0-9a-fA-F_-]+$')
-_LOWER_RUN_RE = re.compile(r'[a-z]{4,}')
-_PATH_SEG_RE = re.compile(r'^(?:[a-z][a-z0-9]*|[A-Z][a-z0-9]*|[0-9]+)$')
-_WORD_DIGIT_ID_RE = re.compile(r'^[A-Za-z]{2,12}[0-9]{6,}[A-Za-z0-9]{0,6}$')
-# 与 (?:[A-Z]{1,4}[a-z]{2,}|[a-z]{3,})+ 语义等价，避免长纯小写前缀在尾字不匹配时产生指数回溯。
-_CAMEL_IDENT_RE = re.compile(
-    r'^(?:[a-z]{3,}|[A-Z]{1,4}[a-z]{2,})(?:[A-Z]{1,4}[a-z]{2,})*(?:[0-9]{1,8}[a-zA-Z0-9]{0,4})?$'
-)
-_BINARY_KEY_RE = re.compile(r'(?:^|[_-])(?:bytes|binary|blob)(?:$|[_-])')
-_URL_OR_B64_TOKEN_RE = re.compile(
-    r'(?P<url>(?:https?|ftp|wss?|file)://[^\s<>"\'\]\)]+)'
-    # 覆盖总长 ≥16 的填充型 10/11 字节 Base64（14+== 与 15+=），避免漏过 zeros_10_pad 等短二进制值。
-    r'|(?P<b64>(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{14}==|[A-Za-z0-9+/]{15}=|[A-Za-z0-9_-]{16,}={1,2}|[A-Za-z0-9_-]{14}==|[A-Za-z0-9_-]{15}=|[A-Za-z0-9_-]{24,})(?![A-Za-z0-9+/=_-]))'
-)
-_URL_QUERY_VAL_RE = re.compile(r'([?&][^=&#\s]+=)([^&#\s]+)')
-_STD_B64_RE = re.compile(r'^[A-Za-z0-9+/]+={0,2}$')
-_URLSAFE_B64_RE = re.compile(r'^[A-Za-z0-9_-]+={0,2}$')
-_MAX_JSON_REDACT_DEPTH = 6
+_EMPTY_ACTION_TRACE_FIELDS: Mapping[str, tuple['ActionTracePublicField', ...]] = MappingProxyType({})
+
+
+def _has_control_or_newline(text: str) -> bool:
+    """检查字符串是否包含 ASCII/C1 控制字符或任意换行符。"""
+    return any(
+        ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f or ch in ('\u2028', '\u2029')
+        for ch in text
+    )
+
+
+@dataclass(frozen=True)
+class ActionTracePublicField:
+    """公开动作摘要的显式有限字段声明；仅允许顶层受控标量类型，严禁自由文本。"""
+
+    source: ActionTraceFieldSource
+    field: str
+    kind: ActionTraceFieldKind
+    label: str | None = None
+    allowed_values: frozenset[str] = frozenset()
+    min_value: int = 0
+    max_value: int = 1_000_000
+
+    def __post_init__(self) -> None:
+        if type(self.source) is not str or self.source not in ('argument', 'result'):
+            raise ValueError(f"不支持的公开字段来源：{self.source!r}，仅支持 'argument' 或 'result'。")
+        if (
+            type(self.field) is not str
+            or not (1 <= len(self.field) <= _MAX_FIELD_NAME_LEN)
+            or _has_control_or_newline(self.field)
+            or any(ch.isspace() for ch in self.field)
+        ):
+            raise ValueError('field 必须为 1~64 字符且不含空白与控制字符的非空字符串。')
+        if type(self.kind) is not str or self.kind not in ('enum', 'count', 'bool'):
+            raise ValueError(f"不支持的公开字段类型：{self.kind!r}，仅支持 'enum'、'count' 或 'bool'。")
+        if self.label is not None:
+            if (
+                type(self.label) is not str
+                or not (1 <= len(self.label) <= _MAX_LABEL_LEN)
+                or not self.label.strip()
+                or _has_control_or_newline(self.label)
+            ):
+                raise ValueError('label 必须为 1~32 字符的非空白字符串，且不得包含控制字符或换行。')
+        if isinstance(self.allowed_values, (str, bytes, bytearray, Mapping)) or not isinstance(self.allowed_values, Collection):
+            raise TypeError('allowed_values 必须为字符串集合，不能为裸字符串、字节串或映射。')
+        validated_values: set[str] = set()
+        for item in self.allowed_values:
+            if type(item) is not str:
+                raise ValueError('allowed_values 中的每一项都必须为字符串。')
+            if (
+                not (1 <= len(item) <= _MAX_ENUM_VALUE_LEN)
+                or not item.strip()
+                or _has_control_or_newline(item)
+            ):
+                raise ValueError('allowed_values 每一项须为 1~32 字符的非空白字符串，且不得包含控制字符或换行。')
+            validated_values.add(item)
+        normalized_values = frozenset(validated_values)
+        object.__setattr__(self, 'allowed_values', normalized_values)
+        if self.kind == 'enum':
+            if not (1 <= len(normalized_values) <= _MAX_ENUM_VALUES):
+                raise ValueError('enum 类型字段必须提供 1~64 项非空 allowed_values。')
+        elif normalized_values:
+            raise ValueError('仅 enum 类型字段允许提供 allowed_values。')
+        if type(self.min_value) is not int or type(self.max_value) is not int:
+            raise ValueError('min_value 与 max_value 必须为严格整数（不接受布尔值）。')
+        if self.kind == 'count' and (self.min_value < 0 or self.min_value > self.max_value):
+            raise ValueError('count 类型字段要求 0 <= min_value <= max_value。')
+
+
+def normalize_action_trace_fields(
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None,
+) -> Mapping[str, tuple[ActionTracePublicField, ...]]:
+    """校验并规范化工具公开字段声明，返回按工具名排序的只读映射。"""
+    if action_trace_fields is None:
+        return _EMPTY_ACTION_TRACE_FIELDS
+    if not isinstance(action_trace_fields, Mapping):
+        raise TypeError('action_trace_fields 必须为工具名到公开字段声明序列的映射。')
+    normalized: dict[str, tuple[ActionTracePublicField, ...]] = {}
+    for tool_name, specs in action_trace_fields.items():
+        if (
+            type(tool_name) is not str
+            or not (1 <= len(tool_name) <= _MAX_TOOL_NAME_LEN)
+            or _has_control_or_newline(tool_name)
+            or any(ch.isspace() for ch in tool_name)
+        ):
+            raise ValueError('action_trace_fields 的工具名必须为 1~128 字符且不含空白与控制字符的非空字符串。')
+        if isinstance(specs, (str, bytes, bytearray)) or not isinstance(specs, Sequence):
+            raise TypeError(f'工具 {tool_name!r} 的公开字段声明必须为序列，不能为裸字符串或字节串。')
+        if len(specs) > _MAX_PUBLIC_FIELDS_PER_TOOL:
+            raise ValueError(f'工具 {tool_name!r} 最多只能声明 {_MAX_PUBLIC_FIELDS_PER_TOOL} 个公开字段。')
+        seen: set[tuple[str, str]] = set()
+        validated_specs: list[ActionTracePublicField] = []
+        for spec in specs:
+            if not isinstance(spec, ActionTracePublicField):
+                raise TypeError(f'工具 {tool_name!r} 的公开字段声明项必须为 ActionTracePublicField 实例。')
+            key_pair = (spec.source, spec.field)
+            if key_pair in seen:
+                raise ValueError(f'工具 {tool_name!r} 存在重复的公开字段声明：{key_pair!r}。')
+            seen.add(key_pair)
+            validated_specs.append(spec)
+        if validated_specs:
+            normalized[tool_name] = tuple(validated_specs)
+    if not normalized:
+        return _EMPTY_ACTION_TRACE_FIELDS
+    ordered = {name: normalized[name] for name in sorted(normalized)}
+    return MappingProxyType(ordered)
+
+
+def action_trace_policy_tag(
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+) -> str:
+    """生成确定性的内部动作摘要策略指纹，用于分区、索引缓存与回看校验隔离。"""
+    normalized = normalize_action_trace_fields(action_trace_fields)
+    if not normalized:
+        return f'{ACTION_TRACE_POLICY_ID}:default'
+    canonical = [
+        [
+            tool_name,
+            [
+                {
+                    'source': spec.source,
+                    'field': spec.field,
+                    'kind': spec.kind,
+                    'label': spec.label,
+                    'allowed_values': sorted(spec.allowed_values) if spec.kind == 'enum' else [],
+                    'min_value': spec.min_value if spec.kind == 'count' else None,
+                    'max_value': spec.max_value if spec.kind == 'count' else None,
+                }
+                for spec in specs
+            ],
+        ]
+        for tool_name, specs in normalized.items()
+    ]
+    payload = json.dumps(canonical, ensure_ascii=False, separators=(',', ':'))
+    return f'{ACTION_TRACE_POLICY_ID}:{digest(payload)[:12]}'
 
 
 def task_non_indexable_tools(task) -> frozenset[str]:
@@ -203,294 +277,22 @@ def validate_memory_tool_exclusivity(
         )
 
 
-def _normalize_key(key: str) -> str:
-    # 将驼峰键名统一为 snake_case，便于大小写无关地识别 reasoning/thinking 与 b64 字段。
-    step = _CAMEL_BOUNDARY_1_RE.sub(r'\1_\2', key)
-    return _CAMEL_BOUNDARY_2_RE.sub(r'\1_\2', step).lower()
-
-
-def _is_sensitive_key(key: str) -> bool:
-    lowered = key.lower()
-    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
-
-
-def _is_base64_key(key: str) -> bool:
-    lowered = _normalize_key(key)
-    return 'base64' in lowered or bool(_BASE64_KEY_RE.search(lowered))
-
-
-def _is_reasoning_key(key: str) -> bool:
-    normalized = _normalize_key(key)
-    if normalized in _REASONING_EXCLUDED_KEYS:
-        return False
-    if normalized in _REASONING_EXACT_KEYS:
-        return True
-    return bool(_REASONING_KEY_RE.search(normalized))
-
-
-def _should_redact_base64_field(value) -> bool:
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
-        return any(item.strip() for item in value)
-    return False
-
-
-def _is_binary_bytes_key(key: str) -> bool:
-    return bool(_BINARY_KEY_RE.search(_normalize_key(key)))
-
-
-def _is_binary_bytes(raw: bytes) -> bool:
-    if not raw:
-        return False
-    if b'\x00' in raw:
-        return True
-    ctrl_count = sum(1 for byte in raw if (byte < 0x20 and byte not in (0x09, 0x0a, 0x0d)) or byte == 0x7f)
-    if ctrl_count >= 2 or (ctrl_count >= 1 and ctrl_count / len(raw) >= 0.05):
-        return True
-    try:
-        decoded = raw.decode('utf-8')
-    except UnicodeDecodeError:
-        return True
-    non_printable = sum(1 for ch in decoded if not ch.isprintable() and ch not in ('\t', '\r', '\n'))
-    return non_printable >= 2
-
-
-def _char_class(ch: str) -> int:
-    if 'A' <= ch <= 'Z':
-        return 1
-    if 'a' <= ch <= 'z':
-        return 2
-    if '0' <= ch <= '9':
-        return 3
-    return 4
-
-
-def _is_single_binary_bytes_b64(text: str) -> bool:
-    candidate = text.strip()
-    if len(candidate) < 8 or len(candidate) % 4 != 0:
-        return False
-    is_urlsafe = ('-' in candidate or '_' in candidate) and ('+' not in candidate and '/' not in candidate)
-    if is_urlsafe:
-        if not _URLSAFE_B64_RE.fullmatch(candidate):
-            return False
-    elif not _STD_B64_RE.fullmatch(candidate):
-        return False
-    try:
-        if is_urlsafe:
-            raw = base64.b64decode(candidate, altchars=b'-_', validate=True)
-        else:
-            raw = base64.b64decode(candidate, validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    return _is_binary_bytes(raw)
-
-
-def _should_redact_binary_bytes_value(value) -> bool:
-    if isinstance(value, str):
-        return _is_single_binary_bytes_b64(value)
-    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
-        return any(_is_single_binary_bytes_b64(item) for item in value)
-    return False
-
-
-def _is_raw_binary_base64(tok: str) -> bool:
-    """识别 <80 字符、无魔数头的原始二进制 Base64，同时排除常见 ID、路径与标识符误报。"""
-    if len(tok) < 16:
-        return False
-    has_pad = '=' in tok
-    if has_pad:
-        if len(tok) % 4 != 0:
-            return False
-    else:
-        if len(tok) % 4 == 1:
-            return False
-        if len(tok) % 4 != 0 and len(tok) < 22:
-            return False
-    core = tok.rstrip('=')
-    if not core:
-        return False
-    is_urlsafe = ('-' in core or '_' in core) and ('+' not in core and '/' not in core)
-    if is_urlsafe:
-        if not _URLSAFE_B64_RE.fullmatch(tok):
-            return False
-    elif not _STD_B64_RE.fullmatch(tok):
-        return False
-
-    # 全 'A'（全零字节）或全 '/'（全 0xff 字节）直接进入解码校验，跳过结构排除。
-    is_uniform_binary = len(set(core)) == 1 and core[0] in ('A', '/') and (has_pad or len(tok) >= 24)
-    if not is_uniform_binary:
-        if not has_pad and _HEX_LIKE_RE.fullmatch(tok):
-            return False
-        if not has_pad and _WORD_DIGIT_ID_RE.fullmatch(tok):
-            return False
-        if _CAMEL_IDENT_RE.fullmatch(tok):
-            return False
-        if not is_urlsafe and '/' in core and not has_pad and '+' not in core:
-            if all(_PATH_SEG_RE.fullmatch(seg) for seg in core.split('/')):
-                return False
-        if is_urlsafe and ('-' in core or '_' in core) and not has_pad:
-            if all(_PATH_SEG_RE.fullmatch(seg) or seg.isupper() for seg in re.split(r'[-_]', core)):
-                return False
-
-        has_upper = any('A' <= ch <= 'Z' for ch in core)
-        has_lower = any('a' <= ch <= 'z' for ch in core)
-        has_digit = any('0' <= ch <= '9' for ch in core)
-        has_sym = any(ch in '+/_-' for ch in core)
-        lower_run_chars = sum(len(m.group(0)) for m in _LOWER_RUN_RE.finditer(core))
-        if not has_sym and lower_run_chars / len(core) >= 0.40:
-            return False
-        if has_sym and not has_pad and lower_run_chars / len(core) >= 0.50:
-            return False
-
-        classes = sum((has_upper, has_lower, has_digit, has_sym))
-        transitions = sum(1 for prev, curr in zip(core, core[1:]) if _char_class(prev) != _char_class(curr))
-        if has_pad:
-            if not (has_sym or classes >= 3 or (classes >= 2 and transitions >= 4)):
-                return False
-        elif is_urlsafe:
-            if not (len(tok) >= 24 and has_upper and has_lower and has_digit and has_sym and transitions >= 6):
-                return False
-        elif len(tok) < 24:
-            if not (
-                (has_sym and classes >= 3 and transitions >= 3)
-                or (classes >= 3 and transitions >= 6)
-                or (has_upper and has_lower and transitions >= 5 and lower_run_chars == 0)
-            ):
-                return False
-        elif not ((has_sym and classes >= 2 and transitions >= 4) or (classes >= 3 and transitions >= 6)):
-            return False
-
-    padded = tok + ('=' * (-len(tok) % 4))
-    try:
-        if is_urlsafe:
-            raw = base64.b64decode(padded, altchars=b'-_', validate=True)
-        else:
-            raw = base64.b64decode(padded, validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    if not _is_binary_bytes(raw):
-        return False
-    if not has_pad and len(tok) < 24 and tok.isalpha():
-        ctrl_count = sum(1 for byte in raw if (byte < 0x20 and byte not in (0x09, 0x0a, 0x0d)) or byte == 0x7f)
-        if b'\x00' not in raw and ctrl_count / len(raw) < 0.5:
-            return False
-    return True
-
-
-def _replace_url_query_value(match: re.Match[str]) -> str:
-    prefix, value = match.group(1), match.group(2)
-    if len(value) >= 80 or _is_raw_binary_base64(value):
-        return f'{prefix}<已省略二进制内容>'
-    return match.group(0)
-
-
-def _replace_url_or_b64(match: re.Match[str]) -> str:
-    url = match.group('url')
-    if url is not None:
-        if '?' not in url:
-            return url
-        return _URL_QUERY_VAL_RE.sub(_replace_url_query_value, url)
-    tok = match.group('b64')
-    if len(tok) >= 80 or _is_raw_binary_base64(tok):
-        return '<已省略二进制内容>'
-    return tok
-
-
-def _replace_mime_base64(match: re.Match[str]) -> str:
-    candidate = match.group(0)
-    compact = _MIME_NEWLINE_RE.sub('', candidate)
-    # 校验长度与严格 Base64 解码，避免误伤普通多行路径或文本。
-    if len(compact) < 64 or len(compact) % 4 != 0:
-        return candidate
-    try:
-        base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError):
-        return candidate
-    return '<已省略二进制内容>'
-
-
-def _redact_text_blobs(text: str) -> str:
-    cleaned = _DATA_URL_BASE64_RE.sub('<已省略二进制内容>', text)
-    cleaned = _MIME_BASE64_RE.sub(_replace_mime_base64, cleaned)
-    cleaned = _SHORT_BINARY_BASE64_RE.sub('<已省略二进制内容>', cleaned)
-    return _URL_OR_B64_TOKEN_RE.sub(_replace_url_or_b64, cleaned)
-
-
 def _truncate_text(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit - 1] + '…'
 
 
-def _sanitize_text(text: str) -> str:
-    # 必须在压缩换行空白之前完成多行 MIME 与 data URL Base64 脱敏。
-    cleaned = _redact_text_blobs(text)
-    cleaned = _CONTROL_CHAR_RE.sub('', cleaned)
-    return _WHITESPACE_RE.sub(' ', cleaned).strip()
-
-
-def _redact_json_value(value, *, _json_depth: int = 0):
-    if isinstance(value, dict):
-        redacted = {}
-        for key, item in value.items():
-            if isinstance(key, str) and _is_sensitive_key(key):
-                redacted[key] = '<已脱敏>'
-            elif isinstance(key, str) and _is_reasoning_key(key):
-                redacted[key] = '<已省略思考内容>'
-            elif isinstance(key, str) and _is_base64_key(key) and _should_redact_base64_field(item):
-                redacted[key] = '<已省略二进制内容>'
-            elif isinstance(key, str) and _is_binary_bytes_key(key) and _should_redact_binary_bytes_value(item):
-                redacted[key] = '<已省略二进制内容>'
-            else:
-                redacted[key] = _redact_json_value(item, _json_depth=_json_depth)
-        return redacted
-    if isinstance(value, list):
-        return [_redact_json_value(item, _json_depth=_json_depth) for item in value]
-    if isinstance(value, str):
-        stripped = value.strip()
-        # 递归解码并脱敏双重编码 JSON 字符串（上限 6 层），覆盖嵌套推理与二进制字段。
-        if _json_depth < _MAX_JSON_REDACT_DEPTH and stripped and stripped[0] in '{[':
-            try:
-                nested = json.loads(stripped)
-            except (TypeError, ValueError):
-                nested = None
-            if isinstance(nested, (dict, list)):
-                return json.dumps(_redact_json_value(nested, _json_depth=_json_depth + 1), ensure_ascii=False)
-        # 在 json.dumps 转义换行之前脱敏多行与短魔数 Base64 内容。
-        return _redact_text_blobs(value)
-    return value
-
-
-def _summarize_arguments(raw_arguments: str) -> str:
-    try:
-        parsed = json.loads(raw_arguments)
-    except (TypeError, ValueError):
-        return ''
-    if not isinstance(parsed, dict) or not parsed:
-        return ''
-    parts: list[str] = []
-    for key, value in list(parsed.items())[:_MAX_ARG_KEYS]:
-        raw_key = str(key)
-        clean_key = _sanitize_text(raw_key)
-        if _is_sensitive_key(raw_key):
-            value_text = '<已脱敏>'
-        elif _is_reasoning_key(raw_key):
-            value_text = '<已省略思考内容>'
-        elif _is_base64_key(raw_key) and _should_redact_base64_field(value):
-            value_text = '<已省略二进制内容>'
-        elif _is_binary_bytes_key(raw_key) and _should_redact_binary_bytes_value(value):
-            value_text = '<已省略二进制内容>'
-        elif isinstance(value, str):
-            value_text = _truncate_text(_sanitize_text(_redact_json_value(value)), _MAX_ARG_VALUE_LEN)
-        else:
-            rendered = json.dumps(_redact_json_value(value), ensure_ascii=False)
-            value_text = _truncate_text(_sanitize_text(rendered), _MAX_ARG_VALUE_LEN)
-        parts.append(f'{clean_key}={value_text}')
-    return _truncate_text(', '.join(parts), _MAX_ARG_SUMMARY_LEN)
+def _sanitize_tool_name(name: str) -> str:
+    """清洗工具名称中的控制字符并折叠空白后安全截断，防止注入伪造摘要字段。"""
+    cleaned = _CONTROL_CHAR_RE.sub('', name)
+    cleaned = _WHITESPACE_RE.sub(' ', cleaned).strip()
+    return _truncate_text(cleaned, _MAX_TOOL_NAME_LEN)
 
 
 def _is_failed_result(raw_result: str) -> bool:
+    if not isinstance(raw_result, str):
+        return False
     try:
         parsed = json.loads(raw_result)
     except (TypeError, ValueError):
@@ -510,25 +312,68 @@ def _is_failed_result(raw_result: str) -> bool:
     return False
 
 
-def _summarize_result(raw_result: str) -> str:
-    if not raw_result:
-        return ''
+def _parse_top_level_object(raw: object) -> dict | None:
+    """仅解析顶层 JSON 对象，不递归解包嵌套字符串，也不解析纯文本正文。"""
+    if not isinstance(raw, str) or not raw:
+        return None
     try:
-        parsed = json.loads(raw_result)
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        text = raw_result
-    else:
-        if isinstance(parsed, (dict, list)):
-            text = json.dumps(_redact_json_value(parsed), ensure_ascii=False)
-        elif isinstance(parsed, str):
-            text = _redact_json_value(parsed)
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_declared_public_fields(
+    raw_args: str,
+    raw_result: str,
+    specs: Sequence[ActionTracePublicField],
+) -> list[str]:
+    """按显式声明的白名单从顶层 JSON 对象提取有限标量字段；缺失、类型不符或越界一律忽略。"""
+    if not specs:
+        return []
+    args_obj = _parse_top_level_object(raw_args) if any(spec.source == 'argument' for spec in specs) else None
+    result_obj = _parse_top_level_object(raw_result) if any(spec.source == 'result' for spec in specs) else None
+    pairs: list[str] = []
+    for spec in specs:
+        container = args_obj if spec.source == 'argument' else result_obj
+        if container is None or spec.field not in container:
+            continue
+        value = container[spec.field]
+        if spec.kind == 'enum':
+            if type(value) is str and value in spec.allowed_values:
+                rendered = value
+            else:
+                continue
+        elif spec.kind == 'count':
+            # 严格校验 int 并排除 bool（Python 中 bool 是 int 子类）。
+            if type(value) is int and spec.min_value <= value <= spec.max_value:
+                rendered = str(value)
+            else:
+                continue
+        elif spec.kind == 'bool':
+            if type(value) is bool:
+                rendered = '是' if value else '否'
+            else:
+                continue
         else:
-            text = raw_result
-    return _truncate_text(_sanitize_text(text), _MAX_RESULT_SUMMARY_LEN)
+            continue
+        display_key = spec.label if spec.label is not None else spec.field
+        pairs.append(f'{display_key}={rendered}')
+    return pairs
 
 
-def extract_action_traces(task, *, excluded_tools: Collection[str] = ()) -> list[tuple[str, str]]:
-    """从权威工具交换记录安全提取脱敏后的公开动作摘要，单任务最多返回 24 条。"""
+def extract_action_traces(
+    task,
+    *,
+    excluded_tools: Collection[str] = (),
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+) -> list[tuple[str, str]]:
+    """从权威工具交换记录提取收窄后的公开动作摘要，单任务最多返回 24 条。
+
+    默认仅输出工具名称与执行状态（成功/失败），不拼接任意参数、结果正文或错误原文；
+    仅在调用方显式声明 ActionTracePublicField 时按白名单补充有限顶层公开字段。
+    """
+    normalized_fields = normalize_action_trace_fields(action_trace_fields)
     exchanges = getattr(task, 'exchanges', None)
     if not exchanges:
         return []
@@ -548,19 +393,18 @@ def extract_action_traces(task, *, excluded_tools: Collection[str] = ()) -> list
         elif role == 'tool' and pending is not None and message['tool_call_id'] == pending[0]:
             call_id, tool_name, raw_args = pending
             pending = None
-            if tool_name in excluded:
+            clean_name = _sanitize_tool_name(tool_name)
+            if tool_name in excluded or clean_name in excluded:
                 continue
             raw_result = message['content']
             status_label = '失败' if _is_failed_result(raw_result) else '成功'
-            clean_name = _sanitize_text(tool_name)
-            parts = [f'调用工具 {clean_name}（状态：{status_label}）']
-            arg_summary = _summarize_arguments(raw_args)
-            if arg_summary:
-                parts.append(f'参数：{arg_summary}')
-            res_summary = _summarize_result(raw_result)
-            if res_summary:
-                parts.append(f'结果：{res_summary}')
-            traces.append((f'action_trace:{call_id}', _truncate_text('；'.join(parts), _MAX_TRACE_SUMMARY_LEN)))
+            summary = f'调用工具 {clean_name}（状态：{status_label}）'
+            specs = normalized_fields.get(tool_name)
+            if specs:
+                public_pairs = _extract_declared_public_fields(raw_args, raw_result, specs)
+                if public_pairs:
+                    summary = f"{summary}；公开字段：{'，'.join(public_pairs)}"
+            traces.append((f'action_trace:{call_id}', _truncate_text(summary, _MAX_TRACE_SUMMARY_LEN)))
             if len(traces) >= _MAX_ACTION_TRACES_PER_TASK:
                 break
     return traces
@@ -573,8 +417,15 @@ def public_fields(task):
             'final_output': '\n\n'.join(text for kind, text in task.outputs if kind == 'final') if task.status == 'complete' else ''}
 
 
-def public_sources(task, *, scope: MemoryScope = 'all', excluded_tools: Collection[str] = ()):
+def public_sources(
+    task,
+    *,
+    scope: MemoryScope = 'all',
+    excluded_tools: Collection[str] = (),
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+):
     resolved_scope = validate_memory_scope(scope)
+    normalized_fields = normalize_action_trace_fields(action_trace_fields)
     if len(task.output_ids) != len(task.outputs):
         raise ValueError('公开消息缺少稳定来源 ID')
     sources = [('user_input', task.id, task.question)] if resolved_scope == 'all' and task.source == 'user' else []
@@ -583,8 +434,15 @@ def public_sources(task, *, scope: MemoryScope = 'all', excluded_tools: Collecti
             continue
         sources.append(('final_output' if kind == 'final' else 'intermediate_output', identifier, text))
     if resolved_scope == 'agent_only':
-        # 自身历史模式不索引用户输入，仅补充经过脱敏与排除过滤的公开动作摘要。
-        sources.extend(('action_trace', source_id, text) for source_id, text in extract_action_traces(task, excluded_tools=excluded_tools))
+        # 自身历史模式不索引用户输入，仅补充收窄与排除过滤后的公开动作摘要。
+        sources.extend(
+            ('action_trace', source_id, text)
+            for source_id, text in extract_action_traces(
+                task,
+                excluded_tools=excluded_tools,
+                action_trace_fields=normalized_fields,
+            )
+        )
     return sources
 
 
@@ -593,17 +451,41 @@ def digest(text):
 
 
 class Memory:
-    def __init__(self, repository, embedding, *, scope: MemoryScope = 'all', excluded_tools: Collection[str] = ()):
+    def __init__(
+        self,
+        repository,
+        embedding,
+        *,
+        scope: MemoryScope = 'all',
+        excluded_tools: Collection[str] = (),
+        action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+    ):
         if embedding is None:
             raise ValueError('启用内置记忆需要提供 Models.embedding')
+        if isinstance(excluded_tools, (str, bytes, bytearray)):
+            raise TypeError('excluded_tools 必须为工具名集合，不能为裸字符串或字节串。')
         self.repository = repository
         self.embedding = embedding
         self.scope: MemoryScope = validate_memory_scope(scope)
         self.excluded_tools: frozenset[str] = frozenset(excluded_tools)
+        self.action_trace_fields = normalize_action_trace_fields(action_trace_fields)
+        self._action_trace_policy_tag: str = action_trace_policy_tag(self.action_trace_fields)
 
-    def with_excluded_tools(self, excluded_tools: Collection[str]) -> 'Memory':
-        """派生绑定新排除工具集合的记忆实例，不修改当前实例。"""
-        return Memory(self.repository, self.embedding, scope=self.scope, excluded_tools=frozenset(excluded_tools))
+    def with_excluded_tools(
+        self,
+        excluded_tools: Collection[str],
+        *,
+        action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+    ) -> 'Memory':
+        """派生绑定新排除工具集合的记忆实例，不修改当前实例；未传 action_trace_fields 时保留原声明。"""
+        resolved_fields = self.action_trace_fields if action_trace_fields is None else action_trace_fields
+        return Memory(
+            self.repository,
+            self.embedding,
+            scope=self.scope,
+            excluded_tools=frozenset(excluded_tools),
+            action_trace_fields=resolved_fields,
+        )
 
     def _allowed_fields(self) -> frozenset[str]:
         return _AGENT_ONLY_QUERY_FIELDS if self.scope == 'agent_only' else _ALL_QUERY_FIELDS
@@ -612,24 +494,20 @@ class Memory:
         return self.excluded_tools - DEFAULT_ACTION_TRACE_EXCLUDED_TOOLS
 
     def _storage_field_for(self, field: str) -> str:
-        # 自定义排除集合切换时隔离 action_trace 存储分区，避免旧向量在 limit=50 截断前挤占名额。
+        # 新策略始终写入独立 p2 动作分区（固定 32 字符 ≤ VARCHAR(64)），彻底隔离旧版 action_trace 历史行。
         if field != 'action_trace':
             return field
         custom = self._custom_excluded_tools()
-        if not custom:
-            return 'action_trace'
-        tag = digest(','.join(sorted(custom)))[:16]
-        return f'action_trace:{tag}'
+        partition_seed = f'policy={self._action_trace_policy_tag}|excl={",".join(sorted(custom))}'
+        return f'action_trace:p2:{digest(partition_seed)[:16]}'
 
     def _storage_source_id_for(self, field: str, source_id: str) -> str:
         if field != 'action_trace':
             return source_id
         storage_field = self._storage_field_for(field)
-        if storage_field == 'action_trace':
-            return source_id
         raw_suffix = source_id.removeprefix('action_trace:')
         candidate = f'{storage_field}:{raw_suffix}'
-        if len(candidate) > 255:
+        if len(candidate.encode('utf-8')) > 255:
             return f'{storage_field}:{digest(raw_suffix)}'
         return candidate
 
@@ -644,7 +522,12 @@ class Memory:
             return
         fields = [
             (field, source_id, text)
-            for field, source_id, text in public_sources(task, scope=self.scope, excluded_tools=self.excluded_tools)
+            for field, source_id, text in public_sources(
+                task,
+                scope=self.scope,
+                excluded_tools=self.excluded_tools,
+                action_trace_fields=self.action_trace_fields,
+            )
             if text.strip()
         ]
         stored_fields = [
@@ -657,10 +540,36 @@ class Memory:
         ]
         fingerprints = {storage_source_id: digest(text) for _, storage_source_id, text in stored_fields}
         task_non_indexable = sorted(task_non_indexable_tools(task))
-        # 默认 all、无排除集合且任务未记录执行期排除工具时沿用既有缓存键；否则隔离键与标记。
+        # 默认 all、无排除集合且任务未记录执行期排除工具时沿用既有缓存键；agent_only 强制纳入动作摘要策略指纹。
         if self.scope == 'all' and not self.excluded_tools and not task_non_indexable:
             key = 'embedding:' + task.id + ':' + digest(self.embedding.space_id)
             marker = {'fields': fingerprints, 'dimensions': self.embedding.dimensions}
+        elif self.scope == 'agent_only':
+            excluded_key = ','.join(sorted(self.excluded_tools))
+            if not task_non_indexable:
+                key = 'embedding:' + task.id + ':' + digest(
+                    f'{self.embedding.space_id}|scope={self.scope}|policy={self._action_trace_policy_tag}|excl={excluded_key}'
+                )
+                marker = {
+                    'fields': fingerprints,
+                    'dimensions': self.embedding.dimensions,
+                    'scope': self.scope,
+                    'action_trace_policy': self._action_trace_policy_tag,
+                    'excluded_hash': digest(excluded_key),
+                }
+            else:
+                task_excl_key = ','.join(task_non_indexable)
+                key = 'embedding:' + task.id + ':' + digest(
+                    f'{self.embedding.space_id}|scope={self.scope}|policy={self._action_trace_policy_tag}|excl={excluded_key}|task_excl={task_excl_key}'
+                )
+                marker = {
+                    'fields': fingerprints,
+                    'dimensions': self.embedding.dimensions,
+                    'scope': self.scope,
+                    'action_trace_policy': self._action_trace_policy_tag,
+                    'excluded_hash': digest(excluded_key),
+                    'task_excluded_hash': digest(task_excl_key),
+                }
         elif not task_non_indexable:
             excluded_key = ','.join(sorted(self.excluded_tools))
             key = 'embedding:' + task.id + ':' + digest(f'{self.embedding.space_id}|scope={self.scope}|excl={excluded_key}')
@@ -697,7 +606,16 @@ class Memory:
             # 仅索引缓存标记允许并发刷新；权威任务或工具动作不重试。
             pass
 
-    async def search(self, plan, *, parent_id):
+    async def search(
+        self,
+        plan,
+        *,
+        parent_id,
+        action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
+    ):
+        if action_trace_fields is not None:
+            scoped = self.with_excluded_tools(self.excluded_tools, action_trace_fields=action_trace_fields)
+            return await scoped.search(plan, parent_id=parent_id)
         path = await self.repository.path(parent_id)
         eligible = []
         for chain_index, task in enumerate(path):
@@ -740,7 +658,12 @@ class Memory:
                 source = next(
                     (
                         text
-                        for field, identifier, text in public_sources(task, scope=self.scope, excluded_tools=self.excluded_tools)
+                        for field, identifier, text in public_sources(
+                            task,
+                            scope=self.scope,
+                            excluded_tools=self.excluded_tools,
+                            action_trace_fields=self.action_trace_fields,
+                        )
                         if field == query.field and self._storage_source_id_for(field, identifier) == source_id
                     ),
                     None,

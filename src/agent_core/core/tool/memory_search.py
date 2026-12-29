@@ -1,5 +1,6 @@
 """主助手只提交自然语言检索需求；祖先范围及参考时间由宿主绑定，结果集通过 CachePool 原子发布。"""
 import asyncio
+from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
 import logging
@@ -8,6 +9,7 @@ from textwrap import dedent
 from uuid import uuid4
 from langgraph.errors import NodeCancelledError
 from pydantic import Field, model_validator
+from ...memory import ActionTracePublicField, action_trace_policy_tag, normalize_action_trace_fields
 from ..json_codec import ModelActionRejected
 from ..subgraph.memory_retrieval import (
     DEFAULT_MEMORY_CACHE_POOL,
@@ -259,12 +261,15 @@ def build_self_history_search_registration(
     thinking_effort: str = 'none',
     cache_pool: CachePool[MemoryQueryEntry] = DEFAULT_MEMORY_CACHE_POOL,
     page_size: int = 3,
+    action_trace_fields: Mapping[str, Sequence[ActionTracePublicField]] | None = None,
 ) -> RegisteredTool:
     """构建助手自身历史言行回溯工具；仅传 recent_turns 时免子图直通按时间倒序读取。"""
     if not isinstance(cache_pool, CachePool):
         raise TypeError('cache_pool 必须为 CachePool 实例')
     if type(page_size) is not int or page_size < 1:
         raise ValueError('每页条数必须为正整数')
+    normalized_action_trace_fields = normalize_action_trace_fields(action_trace_fields)
+    policy_tag = action_trace_policy_tag(normalized_action_trace_fields)
 
     async def execute(args: SearchSelfHistoryArguments):
         if args.query is None and args.recent_turns is not None:
@@ -333,7 +338,8 @@ def build_self_history_search_registration(
         validated_items = _validate_self_history_result(result, max_items=MAX_MEMORY_QUERY_ITEMS)
         items = validated_items[:args.recent_turns] if args.recent_turns is not None else validated_items
         query_id = str(uuid4())
-        entry = MemoryQueryEntry(query_id=query_id, items=items)
+        # 结果集记录当前公开动作摘要策略指纹，供 view_self_history 拒绝旧策略缓存条目。
+        entry = MemoryQueryEntry(query_id=query_id, items=items, policy_tag=policy_tag)
         # 写入由 CachePool 事务暂存，仅在主循环 journal.commit 成功后原子落入作用域 LRU。
         current_tool_cache(cache_pool).put(query_id, entry)
         return ToolExecutionResult(
