@@ -103,7 +103,7 @@ class AgentEvent(BaseModel):
 class Agent:
     def __init__(self, *, models: Models, storage=None, role: str, settings=None, options=None,
                  tools=(), tool_factory=None, builtin_names=None, finish_task=None,
-                 memory_tools=True, memory_scope: MemoryScope | None = None, self_history_tools: bool = False,
+                 memory_tools=_UNSET, memory_scope: MemoryScope | None = None, self_history_tools=_UNSET,
                  auto_index_memory: bool | None = None, reminder_tools=False,
                  file_note_tools: bool = False, file_note_authorize=None,
                  guidance_factory=None, tool_hooks=None, prompt_options: PromptOptions | None = None,
@@ -114,30 +114,41 @@ class Agent:
             raise ValueError('必须提供业务角色提示词')
         if workspace_retention not in ('per_node', 'latest'):
             raise ValueError('workspace_retention 必须为 per_node 或 latest')
-        if type(memory_tools) is not bool:
+        if memory_tools is not _UNSET and type(memory_tools) is not bool:
             raise ValueError('memory_tools 必须为布尔值')
-        if type(self_history_tools) is not bool:
+        if self_history_tools is not _UNSET and type(self_history_tools) is not bool:
             raise ValueError('self_history_tools 必须为布尔值')
         if memory_scope is not None:
             memory_scope = validate_memory_scope(memory_scope)
-        if memory_tools and self_history_tools:
+        # 仅指定 memory_scope='agent_only' 且未显式覆盖开关时，默认收敛到自身历史回溯模式。
+        resolved_self_history = (
+            self_history_tools
+            if self_history_tools is not _UNSET
+            else (memory_scope == 'agent_only' and memory_tools is _UNSET)
+        )
+        resolved_memory_tools = (
+            memory_tools
+            if memory_tools is not _UNSET
+            else (False if (resolved_self_history or memory_scope == 'agent_only') else True)
+        )
+        if resolved_memory_tools and resolved_self_history:
             raise ValueError('memory_tools 与 self_history_tools 互斥，不能同时启用')
-        if self_history_tools and memory_scope == 'all':
+        if resolved_self_history and memory_scope == 'all':
             raise ValueError("self_history_tools=True 与 memory_scope='all' 冲突；请使用 memory_scope='agent_only' 或留空 None")
-        if memory_tools and memory_scope == 'agent_only':
+        if resolved_memory_tools and memory_scope == 'agent_only':
             raise ValueError("memory_tools=True 与 memory_scope='agent_only' 冲突；如需仅检索自身历史言行，请改用 self_history_tools=True 并设 memory_tools=False")
         effective_memory_scope: MemoryScope = (
-            memory_scope if memory_scope is not None else ('agent_only' if self_history_tools else 'all')
+            memory_scope if memory_scope is not None else ('agent_only' if resolved_self_history else 'all')
         )
         self.auto_index_memory = _validate_auto_index_memory(auto_index_memory)
         validate_memory_tool_exclusivity(
-            use_builtin_memory=memory_tools,
+            use_builtin_memory=resolved_memory_tools,
             auto_index_memory=self.auto_index_memory is True,
             tool_names=extract_tool_names(tools),
             memory_scope=effective_memory_scope,
-            use_self_history=self_history_tools,
+            use_self_history=resolved_self_history,
         )
-        if (memory_tools or self_history_tools or self.auto_index_memory is True) and models.embedding is None:
+        if (resolved_memory_tools or resolved_self_history or self.auto_index_memory is True) and models.embedding is None:
             raise ValueError('启用内置记忆工具、历史言行回溯工具或 auto_index_memory=True 时必须提供 Models.embedding')
         if type(file_note_tools) is not bool:
             raise ValueError('file_note_tools 必须为布尔值')
@@ -160,8 +171,8 @@ class Agent:
         self.tools, self.tool_factory = tuple(tools), tool_factory
         self.builtin_names = set(builtin_names) if builtin_names is not None else None
         self.finish_task = finish_task or FinishTask()
-        self.memory_tools = memory_tools
-        self.self_history_tools = self_history_tools
+        self.memory_tools = resolved_memory_tools
+        self.self_history_tools = resolved_self_history
         self.memory_scope: MemoryScope = effective_memory_scope
         self.cache_scopes = SessionCacheScopes(max_scopes=session_capacity)
         self.reminder_tools = reminder_tools
@@ -532,6 +543,11 @@ class Agent:
                 ]
                 entries += [attach_hooks(tool) for tool in memory_entries if not managed or tool.name in selected]
                 core = core.with_registry(ToolRegistry(entries))
+            # 无条件将最终执行期注册表的不可索引工具写入权威 Task，供后续索引与查看持续排除。
+            task_non_indexable = sorted(core.registry.non_indexable_tool_names())
+            journal.task.non_indexable_tools = task_non_indexable
+            if memory is not None and not frozenset(task_non_indexable).issubset(memory.excluded_tools):
+                memory = memory.with_excluded_tools(memory.excluded_tools | frozenset(task_non_indexable))
             if hook_map:
                 unknown_hook_tools = sorted(set(hook_map) - set(core.registry.entries))
                 if unknown_hook_tools:

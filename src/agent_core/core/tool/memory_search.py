@@ -15,6 +15,7 @@ from ..subgraph.memory_retrieval import (
     build_memory_retrieval_subgraph,
     validate_memory_result,
 )
+from ..subgraph.memory_retrieval.pool import MAX_MEMORY_QUERY_ITEMS
 from ..subgraph.memory_retrieval.schema import (
     MemoryRetrievalRequest,
     MemoryRetrievalResult,
@@ -28,7 +29,6 @@ from .registry import RegisteredTool
 from .result import OrdinaryToolContent, ToolExecutionResult
 
 logger = logging.getLogger(__name__)
-_SELF_HISTORY_MAX_ITEMS = 50
 _TASK_ID_PATTERN = re.compile(r'^[0-9a-f]{32}$')
 
 
@@ -167,7 +167,7 @@ def build_memory_search_registration(
     )
 
 
-def _validate_self_history_result(result: MemoryRetrievalResult, *, max_items: int = _SELF_HISTORY_MAX_ITEMS) -> tuple[str, ...]:
+def _validate_self_history_result(result: MemoryRetrievalResult, *, max_items: int = MAX_MEMORY_QUERY_ITEMS) -> tuple[str, ...]:
     """校验自身历史言行回溯结果并提取有序任务引用；上限支持按 recent_turns 拉取至 50 条。"""
     if result.status != 'success' or not result.tasks:
         raise ValueError('失败或空结果不能建立查询')
@@ -330,7 +330,7 @@ def build_self_history_search_registration(
                     'message': '未找到匹配的历史记录，未生成查询 ID，无需调用 view_self_history。',
                 },
             )
-        validated_items = _validate_self_history_result(result, max_items=_SELF_HISTORY_MAX_ITEMS)
+        validated_items = _validate_self_history_result(result, max_items=MAX_MEMORY_QUERY_ITEMS)
         items = validated_items[:args.recent_turns] if args.recent_turns is not None else validated_items
         query_id = str(uuid4())
         entry = MemoryQueryEntry(query_id=query_id, items=items)

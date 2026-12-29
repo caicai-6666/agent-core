@@ -21,16 +21,17 @@
 | 模式 | `Agent` 配置方式 | `AgentRuntime` 配置方式 | `Models.embedding` |
 | --- | --- | --- | --- |
 | 仅内置任务树记忆（`all`，默认） | `memory_tools=True`（默认） | `tools=[..., 'search_memory', 'view_memory_query']` | 必需 |
-| 仅内置任务树记忆（`agent_only`） | `memory_tools=False, self_history_tools=True`（或 `memory_scope='agent_only'`） | `self_history_tools=True`（或 `memory_scope='agent_only', tools=[..., 'search_self_history', 'view_self_history']`） | 必需 |
+| 仅内置任务树记忆（`agent_only`） | `memory_scope='agent_only'`（默认未显式传 `memory_tools` 时自动收敛为 `memory_tools=False, self_history_tools=True`）或 `memory_tools=False, self_history_tools=True` | `self_history_tools=True`（或 `memory_scope='agent_only', tools=[..., 'search_self_history', 'view_self_history']`） | 必需 |
 | 仅 `hy-memory` 长期记忆 | `memory_tools=False, auto_index_memory=False, tools=build_hy_memory_tools(...)` | `tools=[..., *build_hy_memory_tools(...)]`（不传内置记忆工具且 `auto_index_memory` 为 `None`/`False`） | 可为 `None` |
-| 双轨共存：`hy-memory` + 内置 `agent_only` | `memory_tools=False, self_history_tools=True, tools=build_hy_memory_tools(...)` | `tools=[..., *build_hy_memory_tools(...)], self_history_tools=True` | 必需（两轨共用） |
+| 双轨共存：`hy-memory` + 内置 `agent_only` | `memory_tools=False, self_history_tools=True, tools=build_hy_memory_tools(...)`（或 `memory_scope='agent_only', tools=build_hy_memory_tools(...)`） | `tools=[..., *build_hy_memory_tools(...)], self_history_tools=True` | 必需（通过 `embedding_provider` 共用同一实例） |
 | 无记忆（仅对话上下文） | `memory_tools=False` | 不传入任何记忆工具 | 可为 `None` |
 
-双轨共存下，`hy-memory` 负责用户画像、偏好与长期认知，内置 `agent_only` 负责回溯助手自身在当前任务树中说过的话与做过的公开动作，两者职责分离。
+双轨共存下，`hy-memory` 负责用户画像、偏好与长期认知，内置 `agent_only` 负责回溯助手自身在当前任务树中说过的话与做过的公开动作，两者职责分离。通过 `HyMemoryEngine(config, embedding_provider=shared_embedding)` 即可让 `hy-memory` 借用 `Models.embedding` 同一实例（经 `CoreEmbeddingServiceAdapter` 适配给 `HyMemoryClient.from_config(..., embedding_service=...)`）。
 
 > **严格互斥边界：** 初始化与运行装配阶段会调用 `validate_memory_tool_exclusivity` 强校验；以下组合均会立即抛出 `ValueError`：
 >
 > - 同时装配 `hy-memory` 工具与旧版内置全量记忆（`memory_scope='all'` 下的 `memory_tools=True`、`auto_index_memory=True` 或 `search_memory`/`view_memory_query`）；
+> - 显式传入 `memory_tools=True` 且同时设置 `memory_scope='agent_only'` 或 `self_history_tools=True`；
 > - 同时启用 `search_memory`/`view_memory_query` 与 `search_self_history`/`view_self_history`；
 > - `memory_scope='agent_only'` 搭配 `search_memory`/`view_memory_query`，或 `memory_scope='all'` 搭配 `self_history_tools=True`、`search_self_history`/`view_self_history`。
 
@@ -39,16 +40,19 @@
 `memory_scope='agent_only'` 的内置任务树索引与回看遵循以下规则：
 
 - **不索引 `user_input`**：仅跳过用户输入向量化，避免与 `hy-memory` 争抢“用户说了什么”并节省向量开销。
-- **索引范围与 `action_trace` 脱敏**：索引 `intermediate_output`、`final_output` 与脱敏后的 `action_trace`（公开工具动作摘要，单任务最多 24 条、整条不超过 500 字）。默认排除 `thinking` 思考内容，以及 `finish_task`、`emit_progress`、全部记忆检索工具（含 `search_memory`/`view_memory_query`/`search_self_history`/`view_self_history` 与 `hy-memory` 检索工具）和 `workspace_*`、`compact_context`、`read_inbox_messages` 等内部维护工具。敏感参数键名（如 `password`、`passwd`、`secret`、`token`、`api_key`、`apikey`、`authorization`、`credential`、`private_key`、`access_key`）的值替换为 `<已脱敏>`，`data:...;base64,...` 或连续 ≥80 字符疑似 Base64 串替换为 `<已省略二进制内容>`。
-- **工具级隐私排除开关**：`RegisteredTool.memory_indexable: bool = True`（及 `BaseTool.memory_indexable: bool = True`）。设为 `False` 的工具（如静默小纸条或隐私内部工具）会从 `ToolRegistry.non_indexable_tool_names()` 收集，100% 排除出 `action_trace` 向量索引与 `view_self_history` 回看展示（内置记忆工具自身同样固定为 `memory_indexable=False`）。
-- **索引缓存指纹隔离**：默认 `scope='all'` 且无被排除工具时沿用既有缓存键；其余场景在缓存键及 `marker` 中纳入 `scope` 与排序后的被排除工具集合哈希，杜绝不同范围或排除策略之间串用脏缓存。
+- **索引范围与 `action_trace` 脱敏**：索引 `intermediate_output`、`final_output` 与脱敏后的 `action_trace`（公开工具动作摘要，单任务最多 24 条、整条不超过 500 字）。默认排除 `thinking` 思考内容，以及 `finish_task`、`emit_progress`、全部记忆检索工具（含 `search_memory`/`view_memory_query`/`search_self_history`/`view_self_history` 与 `hy-memory` 检索工具）和 `workspace_*`、`compact_context`、`read_inbox_messages` 等内部维护工具。脱敏策略覆盖三类高风险内容并保护普通文本：
+  - 敏感凭据键名（如 `password`、`passwd`、`secret`、`token`、`api_key`、`apikey`、`authorization`、`credential`、`private_key`、`access_key`）的值替换为 `<已脱敏>`；
+  - `data:...;base64,...`、显式 Base64 键（`base64` / `b64`，含 44 字符 PNG 头）、76 列 / 64 列 MIME 多行换行 Base64、常见短二进制魔数头及连续 ≥80 字符疑似 Base64 串替换为 `<已省略二进制内容>`；
+  - 嵌套或双重编码 JSON 中的 `reasoning` / `thinking` / `reasoning_content` 等思考字段（排除 `enable_thinking`、`thinking_effort` 等控制参数）替换为 `<已省略思考内容>`。
+- **工具级隐私排除与跨重启持久化**：`RegisteredTool.memory_indexable: bool = True`（及 `BaseTool.memory_indexable: bool = True`）。设为 `False` 的工具（如静默小纸条或隐私内部工具）会从 `ToolRegistry.non_indexable_tool_names()` 收集并持久化写入 `Task.non_indexable_tools`（即使任务执行当时关闭自动索引也会记录；历史无该字段的旧任务向后兼容可读）。重启、更换工具或重建索引时，`action_trace` 索引与两种查看器（`view_self_history` 和 `view_memory_query`）均会合并该持久排除集合与当前注册表排除集合，确保隐私工具内容不会在后续回看或重建中泄漏。
+- **存储分区与缓存指纹隔离**：默认 `scope='all'` 且无自定义排除工具时沿用既有 `field` / `source_id` 与缓存键；配置自定义排除工具集合时，`Memory` 在底层存储 `field` / `source_id` 上使用 `action_trace:<16位哈希>` 独立分区（零 Schema 改动，SQLite 与 MySQL 均在 ranking 截断前完成分区隔离），并在缓存键及 `marker` 中纳入 `scope` 与排序后的被排除工具集合哈希。切换排除配置不会互相挤占 top-50 名额，也可无损切回旧配置或 `scope='all'`。
 - **精简背景回看渲染**：`view_self_history` 仅按 `extract_action_traces` 渲染 `### 历史公开动作摘要`（不展示原始 `exchanges` 参数或结果 JSON），保留单行截断（≤200 字）的 `### 当轮触发摘要` 作为上下文背景，并继续遵守终态语义展示 `### 历史中途汇报` 与 `### 历史最终答复`。
 
 ### 自身历史回溯工具与免词回看
 
 - **工具与进度提示**：`search_self_history`（`ToolProgress(type='recall', message='正在回溯历史言行')`）与 `view_self_history`（`ToolProgress(type='recall', message='正在查阅历史记录')`）均使用 `type='recall'` 与 `memory_indexable=False`，并复用 `scope='task'` 的 `CachePool` 存放分页结果集。
-- **免词时间与最近 N 轮直通**：`search_self_history` 接受可选 `query` 与 `recent_turns`（1~50），至少提供一个。当仅传 `recent_turns`（`query=None`）时走直通快路径，直接执行 `RetrievalPlan(queries=(), recent_limit=recent_turns)`，**完全跳过子 Agent 模型调用、任务索引与 Embedding 计算**，按时间倒序分页回看。
-- **子图纯时间条件跳过向量化**：检索子图在 `agent_only` 模式下暴露 `set_action_trace_query`、`set_recent_limit` 等条件工具（**不暴露 `set_user_input_query`**）；当 `queries=()` 且仅设置时间范围、状态或 `recent_limit` 时，同样完全跳过 Embedding 计算直接倒序返回。
+- **免词时间与最近 N 轮直通**：`search_self_history` 接受可选 `query` 与 `recent_turns`（1~50），至少提供一个；`SetRecentLimitArguments.limit` 与 `pool.py` 的 `validate_memory_tasks` / `validate_memory_result` 均已统一对齐为 `1~50` 条上限。当仅传 `recent_turns`（`query=None`）时走直通快路径，直接执行 `RetrievalPlan(queries=(), recent_limit=recent_turns)`，**完全跳过子 Agent 模型调用、任务索引与 Embedding 计算**，按时间倒序分页回看。
+- **子图纯时间条件跳过向量化**：检索子图在 `agent_only` 模式下暴露 `set_action_trace_query`、`set_recent_limit` 等条件工具（**不暴露 `set_user_input_query`**），在 `all` 模式下同样对齐支持 `set_recent_limit` 与免词时间/终态/最近轮数回看；当 `queries=()` 且仅设置时间范围、终态或 `recent_limit` 时，两种模式均完全跳过 Embedding 计算直接倒序返回。
 
 ---
 
@@ -97,7 +101,8 @@
 from agent_core import AgentRuntime, Models
 from agent_core.hy_memory import HyMemoryConfig, HyMemoryEngine, build_hy_memory_tools
 
-engine = HyMemoryEngine(
+# 场景一：仅 hy-memory（Models.embedding 可直接传 None，hy-memory 独立持有向量配置）
+standalone_engine = HyMemoryEngine(
     HyMemoryConfig(
         storage_dir='./data/hy_memory',
         llm_base_url='http://127.0.0.1:8000',
@@ -107,29 +112,44 @@ engine = HyMemoryEngine(
         embedding_dims=1024,
     )
 )
-
-user_memory = engine.scope(user_id='alice', workspace_id='assistant', agent_id='assistant')
+standalone_memory = standalone_engine.scope(user_id='alice', workspace_id='assistant', agent_id='assistant')
 runtime = AgentRuntime(models=Models(daily=chat, count_tokens=counter, embedding=None), database=db)
-
 agent = await runtime.create(
     tree_id='alice-main',
     role='你是个人助理。',
-    tools=build_hy_memory_tools(user_memory, preset='cognition'),
+    tools=build_hy_memory_tools(standalone_memory, preset='cognition'),
 )
-# 双轨共存：hy-memory（用户画像/偏好）+ 内置 agent_only（自身历史言行与动作摘要）
+
+# 场景二：双轨共存（hy-memory + 内置 agent_only），共用同一个 shared_embedding 实例
+dual_engine = HyMemoryEngine(
+    HyMemoryConfig(
+        storage_dir='./data/hy_memory_dual',
+        llm_base_url='http://127.0.0.1:8000',
+        llm_model='qwen',
+        # 借用模式下无需重复配置 embedding_base_url / embedding_model；若填 embedding_dims 须与共享实例一致。
+    ),
+    embedding_provider=shared_embedding,
+)
+dual_memory = dual_engine.scope(user_id='alice', workspace_id='assistant', agent_id='assistant')
 dual_runtime = AgentRuntime(
-    models=Models(daily=chat, count_tokens=counter, embedding=embedding),
+    models=Models(daily=chat, count_tokens=counter, embedding=shared_embedding),
     database=db,
 )
 dual_agent = await dual_runtime.create(
     tree_id='alice-dual',
     role='你是个人助理。',
-    tools=build_hy_memory_tools(user_memory, preset='cognition'),
+    tools=build_hy_memory_tools(dual_memory, preset='cognition'),
     self_history_tools=True,
 )
 ```
 
-> **参数说明**：`AgentRuntime.create` / `restore` 传入 `self_history_tools=True` 时，若 `tools` 未显式包含 `search_self_history`、`view_self_history` 会自动补入，且未显式指定 `memory_scope` 时自动收敛为 `'agent_only'`。
+> **共享 `EmbeddingProvider` 借用契约**：传入 `HyMemoryEngine(config, embedding_provider=shared_embedding)` 时，引擎通过 `CoreEmbeddingServiceAdapter` 将该实例适配给 `HyMemoryClient.from_config(..., embedding_service=...)`：
+>
+> - **跨事件循环安全**：`hy-memory` 内部后台写/查线程调用适配器时，会自动通过 `run_coroutine_threadsafe` 调度回调用方事件循环执行（安全复用 `OpenAIEmbeddingClient` 内部的 `httpx.AsyncClient`）；
+> - **维度与参数校验**：构造期即校验 `embed`、`space_id`、`dimensions`（正整数），若同时填写了 `HyMemoryConfig.embedding_dims` 且与 `shared_embedding.dimensions` 不一致则立即抛错；借用模式下 `build_hy_memory_config_dict` 无需强制填写 `embedding_base_url` / `embedding_model`（仅写入占位元数据）；自定义 2 参 `client_factory(config_dict, mode)` 仍兼容非借用模式，启用借用模式时需接受 `embedding_service` 关键字参数或 `**kwargs`（否则抛 `TypeError`）；
+> - **生命周期归宿主持有**：`HyMemoryClient.close()` 与 `HyMemoryEngine.close()` 均不会关闭 `shared_embedding`，请由宿主在所有运行时退出后统一关闭。
+
+> **参数说明**：`AgentRuntime.create` / `restore` 传入 `self_history_tools=True` 时，若 `tools` 未显式包含 `search_self_history`、`view_self_history` 会自动补入，且未显式指定 `memory_scope` 时自动收敛为 `'agent_only'`。直接使用 `Agent(memory_scope='agent_only')` 且未显式指定 `memory_tools` 时（内部默认 `_UNSET`），同样自动收敛为 `memory_tools=False, self_history_tools=True, memory_scope='agent_only'`。
 
 若启用 `'full'` 预设并希望在对话中登记 `include_current_turn=True`（在本轮结束落盘后自动连同本轮工具轨迹一并归档）：
 

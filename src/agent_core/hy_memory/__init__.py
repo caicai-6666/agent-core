@@ -1,6 +1,7 @@
 """通用 `hy-memory` 双轨长期认知记忆子模块（可选依赖 `hy-memory`，惰性按需加载）。"""
 
 from .client import (
+    CoreEmbeddingServiceAdapter,
     HyMemoryEngine,
     HyMemoryError,
     HyMemoryNotConfiguredError,
@@ -70,6 +71,7 @@ from .tools import (
 __all__ = [
     'ArchiveHistoryWorkingMemoryArguments',
     'ArchiveWorkingMemoryArguments',
+    'CoreEmbeddingServiceAdapter',
     'DEFAULT_HY_MEMORY_PROFILE',
     'DEFAULT_MEMORY_CATEGORIES',
     'DEFAULT_MEMORY_CATEGORY',

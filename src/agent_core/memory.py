@@ -1,4 +1,6 @@
 """权威父链、统一公开记忆、向量索引刷新和召回回查。"""
+import base64
+import binascii
 from collections import defaultdict
 from collections.abc import Collection
 import hashlib
@@ -63,10 +65,54 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     'private_key',
     'access_key',
 )
+_REASONING_EXACT_KEYS: frozenset[str] = frozenset({
+    'reasoning',
+    'thinking',
+    'reasoning_content',
+    'thinking_content',
+    'thought',
+    'thoughts',
+    'chain_of_thought',
+    'internal_reasoning',
+    'internal_thinking',
+    'reasoning_trace',
+    'thinking_trace',
+    'scratchpad',
+})
+_REASONING_EXCLUDED_KEYS: frozenset[str] = frozenset({
+    'enable_thinking',
+    'thinking_effort',
+})
+_CAMEL_BOUNDARY_1_RE = re.compile(r'([A-Z]+)([A-Z][a-z])')
+_CAMEL_BOUNDARY_2_RE = re.compile(r'([a-z0-9])([A-Z])')
+_BASE64_KEY_RE = re.compile(r'(?:^|[^a-z0-9])b64(?:$|[^a-z0-9])|b64_?json')
+_REASONING_KEY_RE = re.compile(r'(?:^|[_-])(?:reasoning|thinking)(?:$|[_-])')
 _CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _WHITESPACE_RE = re.compile(r'\s+')
-_DATA_URL_BASE64_RE = re.compile(r'data:[^;\s]+;base64,[A-Za-z0-9+/=]+', re.IGNORECASE)
+_DATA_URL_BASE64_RE = re.compile(
+    r'data:[^;\s]+;base64,[A-Za-z0-9+/=_-]+(?:\r?\n[A-Za-z0-9+/=_-]+)*',
+    re.IGNORECASE,
+)
+_MIME_BASE64_RE = re.compile(
+    r'(?<![A-Za-z0-9+/=_-])(?:[A-Za-z0-9+/]{60,76}(?:\r?\n|(?:\\r)?\\n))+[A-Za-z0-9+/=]{1,76}(?:\r?\n|(?:\\r)?\\n)?(?![A-Za-z0-9+/=_-])'
+)
+_MIME_NEWLINE_RE = re.compile(r'(?:\\r)?\\n|\r?\n')
+_SHORT_BINARY_BASE64_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:iVBORw0KGgo|/9j/4AAQ|R0lGODlh|R0lGODdh|JVBERi0|UEsDB)[A-Za-z0-9+/=_-]{16,}'
+)
 _BASE64_BLOB_RE = re.compile(r'[A-Za-z0-9+/=_-]{80,}')
+_MAX_JSON_REDACT_DEPTH = 6
+
+
+def task_non_indexable_tools(task) -> frozenset[str]:
+    """读取权威任务持久化的执行期不可索引工具集合，兼容不含该字段的历史记录。"""
+    raw = getattr(task, 'non_indexable_tools', None) or ()
+    return frozenset(name for name in raw if isinstance(name, str) and name)
+
+
+def effective_excluded_tools(task, excluded_tools: Collection[str] = ()) -> frozenset[str]:
+    """合并默认排除工具、任务执行期不可索引工具与当前调用方排除集合。"""
+    return DEFAULT_ACTION_TRACE_EXCLUDED_TOOLS | task_non_indexable_tools(task) | frozenset(excluded_tools)
 
 
 def validate_memory_scope(value: object) -> MemoryScope:
@@ -136,9 +182,57 @@ def validate_memory_tool_exclusivity(
         )
 
 
+def _normalize_key(key: str) -> str:
+    # 将驼峰键名统一为 snake_case，便于大小写无关地识别 reasoning/thinking 与 b64 字段。
+    step = _CAMEL_BOUNDARY_1_RE.sub(r'\1_\2', key)
+    return _CAMEL_BOUNDARY_2_RE.sub(r'\1_\2', step).lower()
+
+
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
     return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def _is_base64_key(key: str) -> bool:
+    lowered = _normalize_key(key)
+    return 'base64' in lowered or bool(_BASE64_KEY_RE.search(lowered))
+
+
+def _is_reasoning_key(key: str) -> bool:
+    normalized = _normalize_key(key)
+    if normalized in _REASONING_EXCLUDED_KEYS:
+        return False
+    if normalized in _REASONING_EXACT_KEYS:
+        return True
+    return bool(_REASONING_KEY_RE.search(normalized))
+
+
+def _should_redact_base64_field(value) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        return any(item.strip() for item in value)
+    return False
+
+
+def _replace_mime_base64(match: re.Match[str]) -> str:
+    candidate = match.group(0)
+    compact = _MIME_NEWLINE_RE.sub('', candidate)
+    # 校验长度与严格 Base64 解码，避免误伤普通多行路径或文本。
+    if len(compact) < 64 or len(compact) % 4 != 0:
+        return candidate
+    try:
+        base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        return candidate
+    return '<已省略二进制内容>'
+
+
+def _redact_text_blobs(text: str) -> str:
+    cleaned = _DATA_URL_BASE64_RE.sub('<已省略二进制内容>', text)
+    cleaned = _MIME_BASE64_RE.sub(_replace_mime_base64, cleaned)
+    cleaned = _SHORT_BINARY_BASE64_RE.sub('<已省略二进制内容>', cleaned)
+    return _BASE64_BLOB_RE.sub('<已省略二进制内容>', cleaned)
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -148,22 +242,39 @@ def _truncate_text(text: str, limit: int) -> str:
 
 
 def _sanitize_text(text: str) -> str:
-    cleaned = _DATA_URL_BASE64_RE.sub('<已省略二进制内容>', text)
-    cleaned = _BASE64_BLOB_RE.sub('<已省略二进制内容>', cleaned)
+    # 必须在压缩换行空白之前完成多行 MIME 与 data URL Base64 脱敏。
+    cleaned = _redact_text_blobs(text)
     cleaned = _CONTROL_CHAR_RE.sub('', cleaned)
     return _WHITESPACE_RE.sub(' ', cleaned).strip()
 
 
-def _redact_json_value(value):
+def _redact_json_value(value, *, _json_depth: int = 0):
     if isinstance(value, dict):
-        return {
-            key: ('<已脱敏>' if isinstance(key, str) and _is_sensitive_key(key) else _redact_json_value(item))
-            for key, item in value.items()
-        }
+        redacted = {}
+        for key, item in value.items():
+            if isinstance(key, str) and _is_sensitive_key(key):
+                redacted[key] = '<已脱敏>'
+            elif isinstance(key, str) and _is_reasoning_key(key):
+                redacted[key] = '<已省略思考内容>'
+            elif isinstance(key, str) and _is_base64_key(key) and _should_redact_base64_field(item):
+                redacted[key] = '<已省略二进制内容>'
+            else:
+                redacted[key] = _redact_json_value(item, _json_depth=_json_depth)
+        return redacted
     if isinstance(value, list):
-        return [_redact_json_value(item) for item in value]
+        return [_redact_json_value(item, _json_depth=_json_depth) for item in value]
     if isinstance(value, str):
-        return _DATA_URL_BASE64_RE.sub('<已省略二进制内容>', value)
+        stripped = value.strip()
+        # 递归解码并脱敏双重编码 JSON 字符串（上限 6 层），覆盖嵌套推理与二进制字段。
+        if _json_depth < _MAX_JSON_REDACT_DEPTH and stripped and stripped[0] in '{[':
+            try:
+                nested = json.loads(stripped)
+            except (TypeError, ValueError):
+                nested = None
+            if isinstance(nested, (dict, list)):
+                return json.dumps(_redact_json_value(nested, _json_depth=_json_depth + 1), ensure_ascii=False)
+        # 在 json.dumps 转义换行之前脱敏多行与短魔数 Base64 内容。
+        return _redact_text_blobs(value)
     return value
 
 
@@ -176,11 +287,16 @@ def _summarize_arguments(raw_arguments: str) -> str:
         return ''
     parts: list[str] = []
     for key, value in list(parsed.items())[:_MAX_ARG_KEYS]:
-        clean_key = _sanitize_text(str(key))
-        if _is_sensitive_key(str(key)):
+        raw_key = str(key)
+        clean_key = _sanitize_text(raw_key)
+        if _is_sensitive_key(raw_key):
             value_text = '<已脱敏>'
+        elif _is_reasoning_key(raw_key):
+            value_text = '<已省略思考内容>'
+        elif _is_base64_key(raw_key) and _should_redact_base64_field(value):
+            value_text = '<已省略二进制内容>'
         elif isinstance(value, str):
-            value_text = _truncate_text(_sanitize_text(value), _MAX_ARG_VALUE_LEN)
+            value_text = _truncate_text(_sanitize_text(_redact_json_value(value)), _MAX_ARG_VALUE_LEN)
         else:
             rendered = json.dumps(_redact_json_value(value), ensure_ascii=False)
             value_text = _truncate_text(_sanitize_text(rendered), _MAX_ARG_VALUE_LEN)
@@ -218,6 +334,8 @@ def _summarize_result(raw_result: str) -> str:
     else:
         if isinstance(parsed, (dict, list)):
             text = json.dumps(_redact_json_value(parsed), ensure_ascii=False)
+        elif isinstance(parsed, str):
+            text = _redact_json_value(parsed)
         else:
             text = raw_result
     return _truncate_text(_sanitize_text(text), _MAX_RESULT_SUMMARY_LEN)
@@ -232,7 +350,7 @@ def extract_action_traces(task, *, excluded_tools: Collection[str] = ()) -> list
         native = history_native_messages(messages_from_exchanges(exchanges), status=task.status)
     except Exception:
         return []
-    excluded = DEFAULT_ACTION_TRACE_EXCLUDED_TOOLS | set(excluded_tools)
+    excluded = effective_excluded_tools(task, excluded_tools)
     traces: list[tuple[str, str]] = []
     pending: tuple[str, str, str] | None = None
     for message in native:
@@ -304,6 +422,31 @@ class Memory:
     def _allowed_fields(self) -> frozenset[str]:
         return _AGENT_ONLY_QUERY_FIELDS if self.scope == 'agent_only' else _ALL_QUERY_FIELDS
 
+    def _custom_excluded_tools(self) -> frozenset[str]:
+        return self.excluded_tools - DEFAULT_ACTION_TRACE_EXCLUDED_TOOLS
+
+    def _storage_field_for(self, field: str) -> str:
+        # 自定义排除集合切换时隔离 action_trace 存储分区，避免旧向量在 limit=50 截断前挤占名额。
+        if field != 'action_trace':
+            return field
+        custom = self._custom_excluded_tools()
+        if not custom:
+            return 'action_trace'
+        tag = digest(','.join(sorted(custom)))[:16]
+        return f'action_trace:{tag}'
+
+    def _storage_source_id_for(self, field: str, source_id: str) -> str:
+        if field != 'action_trace':
+            return source_id
+        storage_field = self._storage_field_for(field)
+        if storage_field == 'action_trace':
+            return source_id
+        raw_suffix = source_id.removeprefix('action_trace:')
+        candidate = f'{storage_field}:{raw_suffix}'
+        if len(candidate) > 255:
+            return f'{storage_field}:{digest(raw_suffix)}'
+        return candidate
+
     async def vectors(self, texts, purpose):
         values = await self.embedding.embed(texts, purpose=purpose)
         if len(values) != len(texts):
@@ -318,28 +461,49 @@ class Memory:
             for field, source_id, text in public_sources(task, scope=self.scope, excluded_tools=self.excluded_tools)
             if text.strip()
         ]
-        # 默认 all 且无排除集合时沿用既有缓存键；否则隔离缓存键与标记，防止串用旧缓存。
-        if self.scope == 'all' and not self.excluded_tools:
+        stored_fields = [
+            (
+                self._storage_field_for(field),
+                self._storage_source_id_for(field, source_id),
+                text,
+            )
+            for field, source_id, text in fields
+        ]
+        fingerprints = {storage_source_id: digest(text) for _, storage_source_id, text in stored_fields}
+        task_non_indexable = sorted(task_non_indexable_tools(task))
+        # 默认 all、无排除集合且任务未记录执行期排除工具时沿用既有缓存键；否则隔离键与标记。
+        if self.scope == 'all' and not self.excluded_tools and not task_non_indexable:
             key = 'embedding:' + task.id + ':' + digest(self.embedding.space_id)
-            fingerprints = {source_id: digest(text) for _, source_id, text in fields}
             marker = {'fields': fingerprints, 'dimensions': self.embedding.dimensions}
-        else:
+        elif not task_non_indexable:
             excluded_key = ','.join(sorted(self.excluded_tools))
             key = 'embedding:' + task.id + ':' + digest(f'{self.embedding.space_id}|scope={self.scope}|excl={excluded_key}')
-            fingerprints = {source_id: digest(text) for _, source_id, text in fields}
             marker = {
                 'fields': fingerprints,
                 'dimensions': self.embedding.dimensions,
                 'scope': self.scope,
                 'excluded_hash': digest(excluded_key),
             }
+        else:
+            excluded_key = ','.join(sorted(self.excluded_tools))
+            task_excl_key = ','.join(task_non_indexable)
+            key = 'embedding:' + task.id + ':' + digest(
+                f'{self.embedding.space_id}|scope={self.scope}|excl={excluded_key}|task_excl={task_excl_key}'
+            )
+            marker = {
+                'fields': fingerprints,
+                'dimensions': self.embedding.dimensions,
+                'scope': self.scope,
+                'excluded_hash': digest(excluded_key),
+                'task_excluded_hash': digest(task_excl_key),
+            }
         cached = await self.repository.storage.read(self.repository.scope, key)
         if cached and cached.value == marker:
             return
-        vectors = await self.vectors([text for _, _, text in fields], 'document') if fields else []
+        vectors = await self.vectors([text for _, _, text in stored_fields], 'document') if stored_fields else []
         await self.repository.storage.index(self.repository.scope, space_id=self.embedding.space_id,
-            dimensions=self.embedding.dimensions, documents=[MemoryDocument(task.id, field, source_id, text, tuple(vector), digest(text))
-            for (field, source_id, text), vector in zip(fields, vectors)])
+            dimensions=self.embedding.dimensions, documents=[MemoryDocument(task.id, storage_field, storage_source_id, text, tuple(vector), digest(text))
+            for (storage_field, storage_source_id, text), vector in zip(stored_fields, vectors)])
         from .storage import Write, StorageConflict
         try:
             await self.repository.storage.atomic(self.repository.scope, [Write(key, cached.version if cached else None, marker)])
@@ -382,7 +546,7 @@ class Memory:
             vector = (await self.vectors([query.query], 'query'))[0]
             rows = await self.repository.storage.search(self.repository.scope,
                 space_id=self.embedding.space_id, dimensions=self.embedding.dimensions,
-                task_ids=task_ids, field=query.field, query=query.query, vector=vector, limit=50)
+                task_ids=task_ids, field=self._storage_field_for(query.field), query=query.query, vector=vector, limit=50)
             for task_id, source_id, source_hash, score in rows:
                 if task_id not in allowed:
                     continue
@@ -391,7 +555,7 @@ class Memory:
                     (
                         text
                         for field, identifier, text in public_sources(task, scope=self.scope, excluded_tools=self.excluded_tools)
-                        if field == query.field and identifier == source_id
+                        if field == query.field and self._storage_source_id_for(field, identifier) == source_id
                     ),
                     None,
                 )

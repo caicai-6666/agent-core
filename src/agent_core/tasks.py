@@ -73,6 +73,8 @@ class Task(BaseModel):
     tool_results: dict = Field(default_factory=dict)
     generation_ids: list[str] = Field(default_factory=list)
     rounds: int = 0
+    # 执行期不可索引工具快照；重启或更换工具后仍据此排除对应动作轨迹。
+    non_indexable_tools: list[str] = Field(default_factory=list)
     result: dict | None = None
 
     def cached_result(self):

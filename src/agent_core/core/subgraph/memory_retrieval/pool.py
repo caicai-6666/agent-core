@@ -26,10 +26,13 @@ class MemoryQueryViewRejected(ValueError):
         self.required_action = required_action
 
 
+MAX_MEMORY_QUERY_ITEMS = 50
+
+
 def validate_memory_tasks(ids) -> tuple[str, ...]:
     """校验任务引用数量、格式与唯一性，保持原有顺序。"""
     items = tuple(ids)
-    if (not 1 <= len(items) <= 20
+    if (not 1 <= len(items) <= MAX_MEMORY_QUERY_ITEMS
             or any(not isinstance(i, str) or not re.fullmatch(r'[0-9a-f]{32}', i) for i in items)
             or len(set(items)) != len(items)):
         raise ValueError('记忆任务引用数量、格式或唯一性不合法')
@@ -41,7 +44,7 @@ def validate_memory_result(result) -> tuple[str, ...]:
     if result.status != 'success' or not result.tasks:
         raise ValueError('失败或空结果不能建立查询')
     rankings = tuple((task.node_id, task.score) for task in result.tasks)
-    if (len(rankings) > 20
+    if (len(rankings) > MAX_MEMORY_QUERY_ITEMS
             or len({identifier for identifier, _ in rankings}) != len(rankings)
             or any(a[1] < b[1] for a, b in zip(rankings, rankings[1:]))):
         raise ValueError('查询排名不合法')

@@ -6,7 +6,9 @@ import asyncio
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import datetime
+import inspect
 import logging
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,6 +17,7 @@ from ..infrastructure.mllm import build_api_base_url
 from .config import HyMemoryConfig, HyMemoryMode
 
 if TYPE_CHECKING:
+    from ..providers import EmbeddingProvider
     from ..tasks import TaskRepository
     from .service import HyMemoryService
 
@@ -74,7 +77,140 @@ def _build_llm_extra_body(config: HyMemoryConfig) -> dict[str, Any] | None:
     return None
 
 
-def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
+def _validate_embedding_provider(provider: Any) -> None:
+    """校验传入的共享 `EmbeddingProvider` 是否满足借用契约。"""
+    if not callable(getattr(provider, 'embed', None)):
+        raise TypeError('embedding_provider 必须提供可调用的 async embed(texts, purpose=...) 方法')
+    space_id = getattr(provider, 'space_id', None)
+    if not isinstance(space_id, str) or not space_id.strip():
+        raise ValueError('embedding_provider.space_id 必须为非空字符串')
+    dims = getattr(provider, 'dimensions', None)
+    if type(dims) is not int or dims < 1:
+        raise ValueError('embedding_provider.dimensions 必须为正整数')
+
+
+def _accepts_embedding_service(factory: Callable[..., Any]) -> bool:
+    """判断 `client_factory` 是否接受关键字参数 `embedding_service`（含 `**kwargs`）。"""
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == 'embedding_service' and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+class CoreEmbeddingServiceAdapter:
+    """将 `agent_core.providers.EmbeddingProvider` 适配为 `hy_memory` 的借用 `EmbeddingService`。
+
+    `HyMemoryClient` 在独立后台写/查事件循环中调用本适配器，而 `OpenAIEmbeddingClient`
+    等实现持有的 `httpx.AsyncClient` 绑定在调用方事件循环上；传入 `owner_loop` 后，
+    跨循环调用会通过 `run_coroutine_threadsafe` 调度回 `owner_loop` 执行。
+    本适配器不接管 `provider` 生命周期，`HyMemoryClient.close()` 与 `HyMemoryEngine.close()`
+    均不会关闭底层 `provider`。
+    """
+
+    def __init__(
+        self,
+        provider: EmbeddingProvider,
+        *,
+        owner_loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
+        _validate_embedding_provider(provider)
+        self._provider = provider
+        self._owner_loop = owner_loop
+
+    def _build_meta(self) -> dict[str, Any]:
+        return {
+            'cache_hit': False,
+            'source': 'shared_embedding_provider',
+            'space_id': self._provider.space_id,
+        }
+
+    async def _embed_texts(
+        self,
+        texts: list[str],
+        *,
+        purpose: Literal['query', 'document'],
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        owner_loop = self._owner_loop
+        current_loop = asyncio.get_running_loop()
+        if owner_loop is not None and current_loop is not owner_loop and owner_loop.is_running():
+            raw_vectors = await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(
+                    self._provider.embed(texts, purpose=purpose),
+                    owner_loop,
+                )
+            )
+        else:
+            raw_vectors = await self._provider.embed(texts, purpose=purpose)
+
+        vectors = list(raw_vectors)
+        if len(vectors) != len(texts):
+            raise ValueError(
+                f'共享 embedding_provider 返回向量数量不匹配：expected={len(texts)}, actual={len(vectors)}'
+            )
+        expected_dims = int(self._provider.dimensions)
+        result: list[list[float]] = []
+        for idx, raw_vec in enumerate(vectors):
+            if isinstance(raw_vec, (str, bytes, dict)):
+                raise TypeError(f'共享 embedding_provider 第 {idx} 条返回值不是数值向量序列')
+            vec = [float(x) for x in raw_vec]
+            if len(vec) != expected_dims:
+                raise ValueError(
+                    f'共享 embedding_provider 第 {idx} 条向量维度不匹配：'
+                    f'expected={expected_dims}, actual={len(vec)}'
+                )
+            if not all(math.isfinite(x) for x in vec):
+                raise ValueError(f'共享 embedding_provider 第 {idx} 条向量包含非有限浮点数')
+            result.append(vec)
+        return result
+
+    async def embed(self, text: str, use_cache: bool = True) -> list[float]:
+        del use_cache
+        return (await self._embed_texts([text], purpose='query'))[0]
+
+    async def embed_with_meta(
+        self,
+        text: str,
+        use_cache: bool = True,
+    ) -> tuple[list[float], dict[str, Any]]:
+        return await self.embed(text, use_cache=use_cache), self._build_meta()
+
+    async def embed_batch(self, texts: list[str], use_cache: bool = True) -> list[list[float]]:
+        del use_cache
+        if not texts:
+            return []
+        return await self._embed_texts(list(texts), purpose='document')
+
+    async def embed_queued(self, text: str, use_cache: bool = True) -> list[float]:
+        del use_cache
+        return (await self._embed_texts([text], purpose='document'))[0]
+
+    async def embed_queued_with_meta(
+        self,
+        text: str,
+        use_cache: bool = True,
+    ) -> tuple[list[float], dict[str, Any]]:
+        return await self.embed_queued(text, use_cache=use_cache), self._build_meta()
+
+    def get_embedding_dims(self) -> int:
+        return int(self._provider.dimensions)
+
+
+def build_hy_memory_config_dict(
+    config: HyMemoryConfig,
+    *,
+    embedding_provider: EmbeddingProvider | None = None,
+) -> dict[str, Any]:
     """根据 `HyMemoryConfig` 拼装 `hy-memory` 客户端配置字典（持久化目录统一收口至 `config.storage_dir`）。"""
     resolved_llm_base = (config.llm_base_url or '').strip()
     resolved_llm_model = (config.llm_model or '').strip()
@@ -88,12 +224,44 @@ def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
     resolved_emb_base = (config.embedding_base_url or '').strip()
     resolved_emb_model = (config.embedding_model or '').strip()
     resolved_emb_key = config.embedding_api_key.get_secret_value().strip() or 'EMPTY'
-    resolved_emb_dims = config.embedding_dims
-    if not resolved_emb_base or not resolved_emb_model or not resolved_emb_dims:
-        raise HyMemoryNotConfiguredError(
-            code='MEMORY_EMBEDDING_NOT_CONFIGURED',
-            detail='未配置记忆向量模型地址、模型名称或维度（HyMemoryConfig.embedding_*）',
-        )
+    if embedding_provider is not None:
+        _validate_embedding_provider(embedding_provider)
+        if config.embedding_dims is not None and config.embedding_dims != embedding_provider.dimensions:
+            raise HyMemoryNotConfiguredError(
+                code='MEMORY_EMBEDDING_DIMS_MISMATCH',
+                detail=(
+                    f'HyMemoryConfig.embedding_dims（{config.embedding_dims}）与共享 '
+                    f'embedding_provider.dimensions（{embedding_provider.dimensions}）不一致'
+                ),
+            )
+        resolved_emb_dims = embedding_provider.dimensions
+        embedder_config = {
+            'provider': 'openai',
+            'model': resolved_emb_model or embedding_provider.space_id,
+            'api_key': resolved_emb_key if resolved_emb_base else 'BORROWED',
+            'base_url': build_api_base_url(resolved_emb_base) if resolved_emb_base else 'http://127.0.0.1:0/v1',
+            # 借用模式下向量化由 CoreEmbeddingServiceAdapter 委托共享 EmbeddingProvider 执行，此处仅占位元数据。
+            'embedding_dims': resolved_emb_dims,
+            'timeout': config.embedding_timeout_seconds,
+            'batch_size': config.embedding_batch_size,
+        }
+    else:
+        resolved_emb_dims = config.embedding_dims
+        if not resolved_emb_base or not resolved_emb_model or not resolved_emb_dims:
+            raise HyMemoryNotConfiguredError(
+                code='MEMORY_EMBEDDING_NOT_CONFIGURED',
+                detail='未配置记忆向量模型地址、模型名称或维度（HyMemoryConfig.embedding_*）',
+            )
+        embedder_config = {
+            'provider': 'openai',
+            'model': resolved_emb_model,
+            'api_key': resolved_emb_key,
+            'base_url': build_api_base_url(resolved_emb_base),
+            # 非 Matryoshka 模型（如 qwen3-vl-embedding-8b）传 dimensions 会报错，关闭时置 0。
+            'embedding_dims': resolved_emb_dims if config.embedding_send_dimensions else 0,
+            'timeout': config.embedding_timeout_seconds,
+            'batch_size': config.embedding_batch_size,
+        }
 
     base_path = Path(config.storage_dir).resolve()
     return {
@@ -114,16 +282,7 @@ def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
             'output_token_parameter': config.resolved_llm_output_token_parameter,
             'extra_body': _build_llm_extra_body(config),
         },
-        'embedder': {
-            'provider': 'openai',
-            'model': resolved_emb_model,
-            'api_key': resolved_emb_key,
-            'base_url': build_api_base_url(resolved_emb_base),
-            # 非 Matryoshka 模型（如 qwen3-vl-embedding-8b）传 dimensions 会报错，关闭时置 0。
-            'embedding_dims': resolved_emb_dims if config.embedding_send_dimensions else 0,
-            'timeout': config.embedding_timeout_seconds,
-            'batch_size': config.embedding_batch_size,
-        },
+        'embedder': embedder_config,
         'vector_store': {
             'provider': 'chroma',
             'collection_name': config.collection_name,
@@ -154,7 +313,12 @@ def build_hy_memory_config_dict(config: HyMemoryConfig) -> dict[str, Any]:
     }
 
 
-def _default_hy_memory_client_factory(config_dict: dict[str, Any], mode: str) -> Any:
+def _default_hy_memory_client_factory(
+    config_dict: dict[str, Any],
+    mode: str,
+    *,
+    embedding_service: Any = None,
+) -> Any:
     try:
         from hy_memory import HyMemoryClient  # type: ignore[import-not-found]
     except ModuleNotFoundError:
@@ -162,7 +326,7 @@ def _default_hy_memory_client_factory(config_dict: dict[str, Any], mode: str) ->
             code='MEMORY_EXTRA_NOT_INSTALLED',
             detail='未安装可选依赖 `hy-memory`，请先安装 `agent-core[hy-memory]`（或 `agent-core[brain-memory]` / `agent-core[brain]`）后重试。',
         ) from None
-    return HyMemoryClient.from_config(config_dict, mode=mode)
+    return HyMemoryClient.from_config(config_dict, mode=mode, embedding_service=embedding_service)
 
 
 def _extract_failure_code(result: dict[str, Any]) -> str:
@@ -191,9 +355,18 @@ class HyMemoryEngine:
         self,
         config: HyMemoryConfig,
         *,
-        client_factory: Callable[[dict[str, Any], str], Any] | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        client_factory: Callable[..., Any] | None = None,
     ) -> None:
+        if embedding_provider is not None:
+            _validate_embedding_provider(embedding_provider)
+            if config.embedding_dims is not None and config.embedding_dims != embedding_provider.dimensions:
+                raise ValueError(
+                    f'HyMemoryConfig.embedding_dims（{config.embedding_dims}）与共享 '
+                    f'embedding_provider.dimensions（{embedding_provider.dimensions}）不一致'
+                )
         self._config = config
+        self._embedding_provider = embedding_provider
         self._data_dir = Path(config.storage_dir).resolve()
         self._client_factory = client_factory or _default_hy_memory_client_factory
 
@@ -208,6 +381,10 @@ class HyMemoryEngine:
     @property
     def settings(self) -> HyMemoryConfig:
         return self._config
+
+    @property
+    def embedding_provider(self) -> EmbeddingProvider | None:
+        return self._embedding_provider
 
     @property
     def data_dir(self) -> Path:
@@ -261,7 +438,7 @@ class HyMemoryEngine:
 
     def build_config_dict(self) -> dict[str, Any]:
         """生成并校验 `hy-memory` 运行配置字典。"""
-        return build_hy_memory_config_dict(self._config)
+        return build_hy_memory_config_dict(self._config, embedding_provider=self._embedding_provider)
 
     def can_initialize(self) -> bool:
         """检查功能开关与模型参数是否完备（不触发网络或数据库创建）。"""
@@ -273,11 +450,23 @@ class HyMemoryEngine:
             return False
         return True
 
-    def _create_client_sync(self, config_dict: dict[str, Any]) -> Any:
+    def _create_client_sync(
+        self,
+        config_dict: dict[str, Any],
+        *,
+        embedding_service: Any = None,
+    ) -> Any:
         self._data_dir.mkdir(parents=True, exist_ok=True)
         # hy_memory 内部日志与默认派生路径读取 MEMORY_DATA_DIR，强制收敛到受控目录。
         os.environ['MEMORY_DATA_DIR'] = str(self._data_dir)
-        return self._client_factory(config_dict, self._config.mode)
+        if embedding_service is None:
+            return self._client_factory(config_dict, self._config.mode)
+        if not _accepts_embedding_service(self._client_factory):
+            raise TypeError(
+                '自定义 client_factory 不接受 embedding_service 关键字参数，'
+                '无法传入共享 EmbeddingProvider；请补充 embedding_service 参数或 **kwargs。'
+            )
+        return self._client_factory(config_dict, self._config.mode, embedding_service=embedding_service)
 
     async def _ensure_client(self) -> Any:
         if not self._config.enabled:
@@ -302,8 +491,25 @@ class HyMemoryEngine:
             if self._client is not None:
                 return self._client
             config_dict = self.build_config_dict()
+            embedding_service: CoreEmbeddingServiceAdapter | None = None
+            if self._embedding_provider is not None:
+                if not _accepts_embedding_service(self._client_factory):
+                    raise TypeError(
+                        '自定义 client_factory 不接受 embedding_service 关键字参数，'
+                        '无法传入共享 EmbeddingProvider；请补充 embedding_service 参数或 **kwargs。'
+                    )
+                # 绑定调用方事件循环，保证后台写/查线程可安全复用共享 httpx 客户端。
+                owner_loop = asyncio.get_running_loop()
+                embedding_service = CoreEmbeddingServiceAdapter(
+                    self._embedding_provider,
+                    owner_loop=owner_loop,
+                )
             try:
-                client = await asyncio.to_thread(self._create_client_sync, config_dict)
+                client = await asyncio.to_thread(
+                    self._create_client_sync,
+                    config_dict,
+                    embedding_service=embedding_service,
+                )
             except HyMemoryError:
                 raise
             except Exception as exc:
@@ -623,6 +829,7 @@ class HyMemoryEngine:
 
 
 __all__ = [
+    'CoreEmbeddingServiceAdapter',
     'HyMemoryEngine',
     'HyMemoryError',
     'HyMemoryNotConfiguredError',

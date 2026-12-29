@@ -6,7 +6,7 @@ from typing import Literal
 from ...context_rendering.block import text_block as render_text_block
 from ...context_rendering.attachment import render_attachments
 from ...native_messages import messages_from_exchanges, history_native_messages, native_trace_entries
-from ....memory import extract_action_traces
+from ....memory import extract_action_traces, task_non_indexable_tools
 
 STATUSES = {'complete': '正常完成', 'cancelled': '用户终止', 'superseded': '用户调整方向', 'failed': '执行失败'}
 _CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -99,7 +99,9 @@ def render_memory_page(
         final = content.answer if node.status == 'complete' else ''
         native = history_native_messages(messages_from_exchanges(content.exchanges), status=node.status) if content.exchanges else []
         if native:
-            visible_entries = _filter_trace_entries(native_trace_entries(native, has_final_output=bool(final)), excluded_tools)
+            # 合并任务执行期持久化的不可索引工具，防止重启移除工具后 view_memory_query 泄露轨迹。
+            effective_excluded = set(excluded_tools) | set(task_non_indexable_tools(node))
+            visible_entries = _filter_trace_entries(native_trace_entries(native, has_final_output=bool(final)), effective_excluded)
             if visible_entries:
                 lines += ['', '### 历史执行轨迹']
                 for entry in visible_entries:
